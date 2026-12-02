@@ -19,6 +19,37 @@ they already have.
   - Usage will contribute to your Codex usage limits. [Learn more](https://developers.openai.com/codex/pricing).
 - **Node.js 18.18 or later**
 
+## Agent skills
+
+Primary entry: [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json).
+Claude Code and Codex plugin manifests ship alongside it for agents that use those
+hosts. Packaged skills live under [`plugins/codex/skills/`](plugins/codex/skills/).
+`codex-plugin-workflows` covers install, companion CLI workflows, and
+troubleshooting for any agent. `codex-cli-runtime`, `gpt-5-4-prompting`, and
+`codex-result-handling` are Claude Code rescue-path helpers (delegation through
+the `codex:codex-rescue` subagent) and are not general Codex tutorials.
+
+Agents that support `.agents/plugins`:
+
+```sh
+# add openai/codex-plugin-cc as a marketplace, then install codex@openai-codex
+```
+
+Codex:
+
+```sh
+codex plugin marketplace add openai/codex-plugin-cc
+codex plugin add codex@openai-codex
+```
+
+Claude Code:
+
+```sh
+/plugin marketplace add openai/codex-plugin-cc
+/plugin install codex@openai-codex
+/reload-plugins
+```
+
 ## Install
 
 Add the marketplace in Claude Code:
