@@ -15,7 +15,19 @@
       "author": {
         "name": "OpenAI"
       },
-      "source": "./plugins/codex"
+      "source": "./plugins/codex",
+      "homepage": "https://github.com/openai/codex-plugin-cc",
+      "repository": "https://github.com/openai/codex-plugin-cc",
+      "license": "Apache-2.0",
+      "keywords": [
+        "codex",
+        "openai",
+        "claude-code",
+        "code-review",
+        "delegation",
+        "agent-skills"
+      ],
+      "category": "development"
     }
   ]
 }

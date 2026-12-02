@@ -4,5 +4,16 @@
   "description": "Use Codex from Claude Code to review code or delegate tasks.",
   "author": {
     "name": "OpenAI"
-  }
+  },
+  "homepage": "https://github.com/openai/codex-plugin-cc",
+  "repository": "https://github.com/openai/codex-plugin-cc",
+  "license": "Apache-2.0",
+  "keywords": [
+    "codex",
+    "openai",
+    "claude-code",
+    "code-review",
+    "delegation",
+    "agent-skills"
+  ]
 }

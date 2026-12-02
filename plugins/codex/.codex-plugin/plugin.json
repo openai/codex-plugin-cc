@@ -1,0 +1,43 @@
+{
+  "name": "codex",
+  "version": "1.0.6",
+  "description": "Use Codex from Claude Code to review code or delegate tasks.",
+  "author": {
+    "name": "OpenAI",
+    "url": "https://openai.com"
+  },
+  "homepage": "https://github.com/openai/codex-plugin-cc",
+  "repository": "https://github.com/openai/codex-plugin-cc",
+  "license": "Apache-2.0",
+  "keywords": [
+    "codex",
+    "openai",
+    "claude-code",
+    "code-review",
+    "delegation",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Codex",
+    "shortDescription": "Review code and delegate tasks with Codex",
+    "longDescription": "Installable skills and companion runtime for the OpenAI Codex Claude Code plugin. Covers setup and authentication checks, read-only and adversarial reviews, background job status/result/cancel, task delegation through the local Codex app server, and Claude session transfer into Codex. Slash commands, hooks, and the rescue subagent are Claude Code features; the companion CLI under plugins/codex/scripts works from any Node environment with the Codex CLI installed.",
+    "developerName": "OpenAI",
+    "category": "Coding",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://developers.openai.com/codex/",
+    "privacyPolicyURL": "https://openai.com/policies/privacy-policy/",
+    "termsOfServiceURL": "https://openai.com/policies/terms-of-use/",
+    "defaultPrompt": [
+      "Set up the Codex Claude Code plugin and confirm the local Codex CLI is authenticated.",
+      "Run a read-only Codex review of my current branch against main.",
+      "Delegate a failing test investigation to Codex in the background and check status."
+    ],
+    "brandColor": "#10A37F",
+    "logo": "./assets/openai.png",
+    "composerIcon": "./assets/openai.png"
+  }
+}
