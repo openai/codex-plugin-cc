@@ -68,7 +68,11 @@ node "<plugin>/scripts/codex-companion.mjs" <command> [options]
 Shared flags:
 
 - `--json` on setup/status/result/cancel/transfer for machine-readable output
-- `--wait` / `--background` on review, adversarial-review, and task
+- `--background` on `task` queues a detached worker; check it with `status` / `result`
+- `review` and `adversarial-review` accept `--wait` / `--background` but always run
+  in the foreground; to run them in the background, detach the command with the
+  host's own background shell (for example Claude Code's
+  `Bash(..., run_in_background: true)`), then use `status` / `result` / `cancel`
 - `task` also accepts `--resume-last` / `--resume` / `--fresh`,
   `--model <name|spark>`, `--effort <none|minimal|low|medium|high|xhigh>`
 - Map spoken `spark` to `--model gpt-5.3-codex-spark`
@@ -77,7 +81,7 @@ Examples:
 
 ```sh
 node "<plugin>/scripts/codex-companion.mjs" setup --json
-node "<plugin>/scripts/codex-companion.mjs" review --base main --background
+node "<plugin>/scripts/codex-companion.mjs" review --base main
 node "<plugin>/scripts/codex-companion.mjs" adversarial-review --base main challenge the caching design
 node "<plugin>/scripts/codex-companion.mjs" task --write --background investigate the flaky CI test
 node "<plugin>/scripts/codex-companion.mjs" status
@@ -117,7 +121,8 @@ Docs: [config basic](https://developers.openai.com/codex/config-basic),
 
 - **Codex missing:** `npm install -g @openai/codex`, then rerun `setup`.
 - **Not authenticated:** run `codex login` (or `!codex login` inside Claude Code).
-- **Review/task hangs:** prefer `--background`, then `status` / `result` / `cancel`.
+- **Long reviews/tasks:** use `task --background`, or run reviews through the host's
+  background shell, then `status` / `result` / `cancel`.
 - **Malformed helper output:** surface the companion stderr; do not invent findings.
 - **Review findings:** present them; do not auto-apply fixes unless the user asks.
 - **Rescue failure in Claude Code:** report the failure and stop; do not implement a
