@@ -78,11 +78,11 @@ function formatRepositoryChanges(changes) {
       ? `Working-tree or index paths changed: ${names}`
       : `${changes.files.length} working-tree or index paths changed. Inspect Git status for details.`);
   }
-  if (changes.dirtySubmodules.length) {
-    const names = JSON.stringify(changes.dirtySubmodules);
+  if (changes.inconclusivePaths.length) {
+    const names = JSON.stringify(changes.inconclusivePaths);
     lines.push(Buffer.byteLength(names) <= 24 * 1024
-      ? `Submodule changes could not be ruled out: ${names}. Inspect these working trees before deciding.`
-      : `Submodule changes could not be ruled out for ${changes.dirtySubmodules.length} paths. Inspect submodule status before deciding.`);
+      ? `Changes could not be ruled out inside these repository paths: ${names}. Inspect these working trees before deciding.`
+      : `Changes could not be ruled out inside ${changes.inconclusivePaths.length} repository paths. Inspect nested working trees before deciding.`);
   }
   return lines.join("\n");
 }
@@ -201,7 +201,7 @@ function main() {
     changes &&
     changes.beforeHead === changes.afterHead &&
     changes.files.length === 0 &&
-    changes.dirtySubmodules.length === 0
+    changes.inconclusivePaths.length === 0
   ) {
     clearReviewBaseline(workspaceRoot, sessionId);
     logNote(runningTaskNote);

@@ -140,7 +140,7 @@ export function getReviewSnapshot(cwd) {
   const headPrefix = "# branch.oid ";
   let head = null;
   const files = [];
-  const dirtySubmodules = [];
+  const inconclusivePaths = [];
   for (const entry of status.split("\0")) {
     if (entry.startsWith(headPrefix)) {
       const oid = entry.slice(headPrefix.length);
@@ -153,10 +153,13 @@ export function getReviewSnapshot(cwd) {
     }
     const fields = entry.split(" ");
     const name = fields.slice(pathStart).join(" ");
-    // Porcelain v2 reports submodule changes as S<c><m><u>. Directory stats
-    // cannot detect a second in-place edit while those flags stay the same.
-    if (entry[0] !== "?" && fields[2].startsWith("S") && fields[2] !== "S...") {
-      dirtySubmodules.push(name);
+    // With all untracked files listed, Git still reports an embedded repository
+    // as a directory. Neither that entry nor a changed submodule's status flags
+    // can show another in-place edit inside its working tree.
+    const untrackedDirectory = entry[0] === "?" && name.endsWith("/");
+    const changedSubmodule = entry[0] !== "?" && fields[2].startsWith("S") && fields[2] !== "S...";
+    if (untrackedDirectory || changedSubmodule) {
+      inconclusivePaths.push(name);
     }
     let stamp = "";
     try {
@@ -169,7 +172,7 @@ export function getReviewSnapshot(cwd) {
     }
     files.push([name, `${entry}\0${stamp}`]);
   }
-  return { head, files, dirtySubmodules };
+  return { head, files, inconclusivePaths };
 }
 
 export function resolveReviewTarget(cwd, options = {}) {

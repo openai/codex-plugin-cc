@@ -143,8 +143,9 @@ export function getTurnRepositoryChanges(cwd, sessionId) {
     const files = [...new Set([...beforeFiles.keys(), ...afterFiles.keys()])]
       .filter((name) => beforeFiles.get(name) !== afterFiles.get(name))
       .sort();
-    const dirtySubmodules = [...new Set([...(before.dirtySubmodules ?? []), ...after.dirtySubmodules])].sort();
-    return { beforeHead: before.head, afterHead: after.head, files, dirtySubmodules };
+    const beforeInconclusive = before.inconclusivePaths ?? before.dirtySubmodules ?? [];
+    const inconclusivePaths = [...new Set([...beforeInconclusive, ...after.inconclusivePaths])].sort();
+    return { beforeHead: before.head, afterHead: after.head, files, inconclusivePaths };
   } catch {
     return null;
   }

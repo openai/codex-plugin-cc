@@ -2230,12 +2230,56 @@ test("stop review inspects a submodule that was already dirty at the start of th
   assert.ok(fs.existsSync(statePath), "expected the dirty submodule to trigger a review");
   const reviewedState = fs.readFileSync(statePath, "utf8");
   const { lastTurnStart } = JSON.parse(reviewedState);
-  assert.match(lastTurnStart?.prompt ?? "", /Submodule changes could not be ruled out: \["nested"\]/);
+  assert.match(lastTurnStart?.prompt ?? "", /Changes could not be ruled out inside these repository paths: \["nested"\]/);
 
   fs.writeFileSync(work, "const value = 0;\n");
   hook("UserPromptSubmit");
   hook("Stop");
   assert.equal(fs.readFileSync(statePath, "utf8"), reviewedState);
+});
+
+test("stop review inspects an untracked nested worktree", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "adversarial-clean");
+  initGitRepo(repo);
+
+  fs.writeFileSync(path.join(repo, "work.js"), "const value = 0;\n");
+  run("git", ["add", "work.js"], { cwd: repo });
+  const committed = run("git", ["commit", "-m", "init"], { cwd: repo });
+  assert.equal(committed.status, 0, committed.stderr);
+  const worktree = ".claude/worktrees/topic";
+  const added = run("git", ["worktree", "add", "--detach", worktree, "HEAD"], { cwd: repo });
+  assert.equal(added.status, 0, added.stderr);
+  const status = run("git", ["status", "--porcelain=v2", "--untracked-files=all"], { cwd: repo });
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, /\? \.claude\/worktrees\/topic\//);
+
+  const env = buildEnv(binDir);
+  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: repo, env });
+  assert.equal(setup.status, 0, setup.stderr);
+  const input = { cwd: repo, session_id: "sess-untracked-worktree" };
+  const captured = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env,
+    input: JSON.stringify({ ...input, hook_event_name: "UserPromptSubmit" })
+  });
+  assert.equal(captured.status, 0, captured.stderr);
+
+  fs.writeFileSync(path.join(repo, worktree, "work.js"), "const value = 2;\n");
+  const stopped = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env,
+    input: JSON.stringify({
+      ...input,
+      hook_event_name: "Stop",
+      last_assistant_message: "Updated the example in the worktree."
+    })
+  });
+  assert.equal(stopped.status, 0, stopped.stderr);
+
+  const { lastTurnStart } = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.match(lastTurnStart?.prompt ?? "", /Changes could not be ruled out inside these repository paths: \["\.claude\/worktrees\/topic\/"\]/);
 });
 
 test("stop hook does not block when Codex is unavailable even if the review gate is enabled", () => {

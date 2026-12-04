@@ -231,7 +231,7 @@ You can also use `/codex:setup` to manage the optional review gate.
 /codex:setup --disable-review-gate
 ```
 
-When the review gate is enabled, the plugin compares Git state at the start and end of each turn. It passes the observed working-tree changes or commit range to Codex alongside Claude's final response. The hook skips the review when it can confirm the Git state is unchanged. A dirty submodule still triggers a review because its parent repository may not show further changes inside it. After an interrupted turn, the next prompt starts a fresh comparison. If the review finds issues, the hook blocks the stop so Claude can address them first.
+When the review gate is enabled, the plugin compares Git state at the start and end of each turn. It passes the observed working-tree changes or commit range to Codex alongside Claude's final response. The hook skips the review when it can confirm the Git state is unchanged. A dirty submodule or an untracked nested Git repository or worktree still triggers a review because the parent repository may not show edits inside it. After an interrupted turn, the next prompt starts a fresh comparison. If the review finds issues, the hook blocks the stop so Claude can address them first.
 
 > [!WARNING]
 > The review gate can create a long-running Claude/Codex loop and may drain usage limits quickly. Only enable it when you plan to actively monitor the session.
