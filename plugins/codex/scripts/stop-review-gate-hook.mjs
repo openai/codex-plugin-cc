@@ -65,7 +65,7 @@ function buildStopReviewPrompt(input, changes) {
 
 function formatRepositoryChanges(changes) {
   if (!changes) {
-    return "No before-turn Git snapshot is available. Verify the scope of any edits before deciding.";
+    return "No before-turn Git snapshot is available. Inspect Git status and recent commits to determine which changes belong to this turn, even if the working tree is clean.";
   }
   const lines = ["Repository state observed during this turn:"];
   if (changes.beforeHead !== changes.afterHead) {

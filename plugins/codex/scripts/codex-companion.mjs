@@ -21,7 +21,7 @@ import {
     runAppServerReview,
     runAppServerTurn
   } from "./lib/codex.mjs";
-import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
+import { resolveClaudeSessionPath, TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
 import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
@@ -34,6 +34,7 @@ import {
   upsertJob,
   writeJobFile
 } from "./lib/state.mjs";
+import { preserveUnavailableReviewBaseline } from "./lib/stop-review-state.mjs";
 import {
   buildSingleJobSnapshot,
   buildStatusSnapshot,
@@ -227,6 +228,10 @@ async function handleSetup(argv) {
   const actionsTaken = [];
 
   if (options["enable-review-gate"]) {
+    if (!getConfig(workspaceRoot).stopReviewGate) {
+      // Setup can follow edits. A later prompt in this turn must not snapshot them as preexisting.
+      preserveUnavailableReviewBaseline(workspaceRoot, getCurrentClaudeSessionId(), process.env[TRANSCRIPT_PATH_ENV]);
+    }
     setConfig(workspaceRoot, "stopReviewGate", true);
     actionsTaken.push(`Enabled the stop-time review gate for ${workspaceRoot}.`);
   } else if (options["disable-review-gate"]) {

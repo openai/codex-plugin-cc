@@ -2144,6 +2144,42 @@ test("stop review sends repository changes from a turn that ends with a status u
   assert.equal(fs.readFileSync(fakeStatePath, "utf8"), stateBeforeUnchangedTurn);
 });
 
+test("stop review catches a commit when a background prompt follows gate setup in the same turn", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  const sessionId = "sess-setup-before-stop";
+  const transcriptPath = path.join(binDir, "session.jsonl");
+  const env = {
+    ...buildEnv(binDir),
+    CODEX_COMPANION_SESSION_ID: sessionId,
+    CODEX_COMPANION_TRANSCRIPT_PATH: transcriptPath
+  };
+  const hook = (hook_event_name, data) => {
+    const result = run("node", [STOP_HOOK], {
+      cwd: repo, env,
+      input: JSON.stringify({ cwd: repo, session_id: sessionId, transcript_path: transcriptPath, hook_event_name, ...data })
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  hook("UserPromptSubmit", { prompt: "Add a file and enable review." });
+  fs.writeFileSync(path.join(repo, "work.js"), "const value = 1;\n");
+  run("git", ["add", "work.js"], { cwd: repo });
+  const commit = run("git", ["commit", "-m", "add example"], { cwd: repo });
+  assert.equal(commit.status, 0, commit.stderr);
+  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: repo, env });
+  assert.equal(setup.status, 0, setup.stderr);
+  hook("UserPromptSubmit", { prompt: "A background task finished." });
+  const result = hook("Stop", { last_assistant_message: "Tests pass, waiting for review." });
+  assert.ok(result, "a late background prompt must not hide the commit");
+  assert.equal(JSON.parse(result).decision, "block");
+  const { lastTurnStart } = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.match(lastTurnStart.prompt, /No before-turn Git snapshot is available/);
+  assert.match(lastTurnStart.prompt, /recent commits/);
+});
+
 test("stop review rechecks a blocked turn after a background prompt when enabled mid-turn", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
