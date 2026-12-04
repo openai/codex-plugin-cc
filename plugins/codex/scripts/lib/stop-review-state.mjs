@@ -92,7 +92,7 @@ export function captureReviewBaseline(cwd, sessionId, transcriptPath) {
       const before = readJsonFile(file);
       // Extra prompt events can arrive in the same turn. Only a subsequent
       // interruption in the main transcript invalidates the saved baseline.
-      if (before && !hasNewInterruption(transcriptPath, before.transcriptOffset, transcriptOffset)) {
+      if (!hasNewInterruption(transcriptPath, before?.transcriptOffset, transcriptOffset)) {
         return;
       }
     } catch {
@@ -100,14 +100,13 @@ export function captureReviewBaseline(cwd, sessionId, transcriptPath) {
     }
   }
 
-  let snapshot = null;
+  let snapshot;
   try {
     snapshot = { ...getReviewSnapshot(cwd), transcriptOffset };
   } catch {
-    if (!replacing) {
-      return;
-    }
-    // A failed capture must not keep attributing an interrupted turn's edits.
+    // Keep the failed first attempt so a same-turn submission cannot use
+    // a repository that already contains this turn's edits as a baseline.
+    snapshot = { unavailable: true, transcriptOffset };
   }
   const tempFile = `${file}.${process.pid}.tmp`;
   try {
@@ -142,6 +141,9 @@ export function getTurnRepositoryChanges(cwd, sessionId) {
   }
   try {
     const before = readJsonFile(snapshotPath(cwd, sessionId));
+    if (!before || before.unavailable) {
+      return null;
+    }
     const after = getReviewSnapshot(cwd);
     const beforeFiles = fileStamps(before.files);
     const afterFiles = fileStamps(after.files);

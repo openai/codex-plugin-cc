@@ -248,3 +248,26 @@ test("stop review retains parent index changes at paths shared with a linked wor
 
   assert.deepEqual(getTurnRepositoryChanges(cwd, sessionId)?.files, ["nested/work.js"]);
 });
+
+test("an interruption clears an unavailable baseline before the next turn", (t) => {
+  const cwd = makeTempDir();
+  const transcriptPath = path.join(makeTempDir(), "session.jsonl");
+  const sessionId = "interrupted-missing-baseline";
+  t.after(() => clearReviewBaseline(cwd, sessionId));
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+
+  initGitRepo(cwd);
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+  assert.equal(getTurnRepositoryChanges(cwd, sessionId), null);
+
+  const entry = {
+    type: "user",
+    message: {
+      role: "user",
+      content: [{ type: "text", text: "[Request interrupted by user]" }]
+    }
+  };
+  fs.writeFileSync(transcriptPath, `${JSON.stringify(entry)}\n`);
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+  assert.deepEqual(getTurnRepositoryChanges(cwd, sessionId)?.files, []);
+});

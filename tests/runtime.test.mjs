@@ -2144,6 +2144,44 @@ test("stop review sends repository changes from a turn that ends with a status u
   assert.equal(fs.readFileSync(fakeStatePath, "utf8"), stateBeforeUnchangedTurn);
 });
 
+test("stop review preserves a failed baseline when Git is initialized during a turn", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "adversarial-clean");
+  const env = buildEnv(binDir);
+  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: repo, env });
+  assert.equal(setup.status, 0, setup.stderr);
+
+  const input = { cwd: repo, session_id: "sess-failed-stop-review-baseline" };
+  const hook = (hook_event_name, data = {}) => {
+    const result = run("node", [STOP_HOOK], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({ ...input, hook_event_name, ...data })
+    });
+    assert.equal(result.status, 0, result.stderr);
+  };
+
+  hook("UserPromptSubmit", { prompt: "Create this repository." });
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "work.js"), "const value = 1;\n");
+  const staged = run("git", ["add", "work.js"], { cwd: repo });
+  assert.equal(staged.status, 0, staged.stderr);
+  const committed = run("git", ["commit", "-m", "initial work"], { cwd: repo });
+  assert.equal(committed.status, 0, committed.stderr);
+
+  hook("UserPromptSubmit", { prompt: "A background task finished." });
+  hook("Stop", { last_assistant_message: "Setup is complete." });
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  const reviewed = fs.readFileSync(statePath, "utf8");
+  const { lastTurnStart } = JSON.parse(reviewed);
+  assert.match(lastTurnStart?.prompt ?? "", /No before-turn Git snapshot is available/);
+
+  hook("UserPromptSubmit", { prompt: "Give me a status update." });
+  hook("Stop", { last_assistant_message: "The repository is ready." });
+  assert.equal(fs.readFileSync(statePath, "utf8"), reviewed);
+});
+
 test("stop review refreshes the baseline after an interrupted turn", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
