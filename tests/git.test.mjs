@@ -249,6 +249,61 @@ test("stop review retains parent index changes at paths shared with a linked wor
   assert.deepEqual(getTurnRepositoryChanges(cwd, sessionId)?.files, ["nested/work.js"]);
 });
 
+test("a slow interrupted-turn refresh cannot overwrite another process's fresh baseline", (t) => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  const sessionId = "overlapping-refresh";
+  const transcriptPath = path.join(makeTempDir(), "session.jsonl");
+  t.after(() => clearReviewBaseline(cwd, sessionId));
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+  fs.writeFileSync(transcriptPath, JSON.stringify({
+    type: "user", message: { role: "user", content: "[Request interrupted by user]" }
+  }) + "\n");
+
+  // Pause this hook after it reads the old baseline. Let a second hook finish
+  // and Claude edit the tree before the first hook takes its Git snapshot.
+  const read = fs.readFileSync;
+  let refreshed;
+  const stub = t.mock.method(fs, "readFileSync", (file, ...args) => {
+    const data = read(file, ...args);
+    if (typeof file === "string" && path.basename(file).startsWith("stop-review-")) {
+      stub.mock.restore();
+      const moduleUrl = new URL("../plugins/codex/scripts/lib/stop-review-state.mjs", import.meta.url);
+      refreshed = run(process.execPath, ["--input-type=module", "-e",
+        `import { captureReviewBaseline } from ${JSON.stringify(moduleUrl.href)};
+         captureReviewBaseline(...process.argv.slice(1));`,
+        cwd, sessionId, transcriptPath
+      ], { shell: false });
+      fs.writeFileSync(path.join(cwd, "work.js"), "const value = 1;\n");
+    }
+    return data;
+  });
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+  assert.equal(refreshed?.status, 0, refreshed?.stderr);
+  assert.deepEqual(getTurnRepositoryChanges(cwd, sessionId)?.files, ["work.js"]);
+});
+
+test("an unfinished replacement forces review until the baseline is cleared", (t) => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  const sessionId = "interrupted-replacement";
+  const transcriptPath = path.join(makeTempDir(), "session.jsonl");
+  t.after(() => clearReviewBaseline(cwd, sessionId));
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+  fs.writeFileSync(transcriptPath, JSON.stringify({
+    type: "user", message: { role: "user", content: "[Request interrupted by user]" }
+  }) + "\n");
+  const rename = t.mock.method(fs, "renameSync", () => { throw new Error("replacement failed"); });
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+  rename.mock.restore();
+  assert.equal(getTurnRepositoryChanges(cwd, sessionId), null);
+  const [claim] = rename.mock.calls[0].arguments;
+  clearReviewBaseline(cwd, sessionId);
+  assert.equal(fs.existsSync(claim), false);
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+  assert.deepEqual(getTurnRepositoryChanges(cwd, sessionId)?.files, []);
+});
+
 test("an interruption clears an unavailable baseline before the next turn", (t) => {
   const cwd = makeTempDir();
   const transcriptPath = path.join(makeTempDir(), "session.jsonl");

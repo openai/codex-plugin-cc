@@ -18,6 +18,15 @@ function snapshotPath(cwd, sessionId) {
   return path.join(resolveStateDir(cwd), `stop-review-${hash}.json`);
 }
 
+function replacementPath(file) {
+  try {
+    const stat = fs.statSync(file, { bigint: true });
+    return `${file}.${stat.ino}.${stat.birthtimeNs}.lock`;
+  } catch {
+    return null;
+  }
+}
+
 function discardSnapshot(file) {
   try {
     fs.rmSync(file, { force: true });
@@ -85,8 +94,8 @@ export function captureReviewBaseline(cwd, sessionId, transcriptPath) {
     return;
   }
   const file = snapshotPath(cwd, sessionId);
+  const replacing = replacementPath(file);
   const transcriptOffset = transcriptSize(transcriptPath);
-  const replacing = fs.existsSync(file);
   if (replacing) {
     try {
       const before = readJsonFile(file);
@@ -116,7 +125,7 @@ export function preserveUnavailableReviewBaseline(cwd, sessionId, transcriptPath
     return;
   }
   const file = snapshotPath(cwd, sessionId);
-  const replacing = fs.existsSync(file);
+  const replacing = replacementPath(file);
   if (replacing) {
     try {
       const before = readJsonFile(file);
@@ -136,7 +145,16 @@ function writeReviewBaseline(file, snapshot, replacing) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     writeJsonFile(tempFile, snapshot);
     if (replacing) {
-      fs.renameSync(tempFile, file);
+      // Claim this particular baseline only after the Git snapshot is ready.
+      // Another prompt may have refreshed or cleared it while Git was running.
+      fs.linkSync(tempFile, replacing);
+      if (replacementPath(file) !== replacing) {
+        discardSnapshot(replacing);
+        return;
+      }
+      // Rename consumes the claim atomically. If it fails, Stop must fall back
+      // to review until the old baseline and its claim are cleared together.
+      fs.renameSync(replacing, file);
     } else {
       fs.linkSync(tempFile, file);
     }
@@ -149,7 +167,12 @@ function writeReviewBaseline(file, snapshot, replacing) {
 
 export function clearReviewBaseline(cwd, sessionId) {
   if (sessionId) {
-    discardSnapshot(snapshotPath(cwd, sessionId));
+    const file = snapshotPath(cwd, sessionId);
+    const replacing = replacementPath(file);
+    discardSnapshot(file);
+    if (replacing) {
+      discardSnapshot(replacing);
+    }
   }
 }
 
@@ -163,11 +186,17 @@ export function getTurnRepositoryChanges(cwd, sessionId) {
     return null;
   }
   try {
-    const before = readJsonFile(snapshotPath(cwd, sessionId));
+    const file = snapshotPath(cwd, sessionId);
+    const replacing = replacementPath(file);
+    const before = readJsonFile(file);
     if (!before || before.unavailable) {
       return null;
     }
     const after = getReviewSnapshot(cwd);
+    if (!replacing || replacementPath(file) !== replacing || fs.existsSync(replacing)) {
+      // An overlapping or unfinished replacement cannot prove there were no edits.
+      return null;
+    }
     const beforeFiles = fileStamps(before.files);
     const afterFiles = fileStamps(after.files);
     const changedFiles = [...new Set([...beforeFiles.keys(), ...afterFiles.keys()])]
