@@ -2077,7 +2077,13 @@ test("stop review sends repository changes from a turn that ends with a status u
 
   fs.writeFileSync(path.join(repo, "already-dirty.js"), "const existing = 1;\n");
   fs.writeFileSync(path.join(repo, "untouched.js"), "const unrelated = 0;\n");
-  const input = { cwd: repo, session_id: "sess-stop-review", last_assistant_message: "Tests pass, waiting for review." };
+  const transcriptPath = path.join(binDir, "session.jsonl");
+  const input = {
+    cwd: repo,
+    session_id: "sess-stop-review",
+    transcript_path: transcriptPath,
+    last_assistant_message: "Tests pass, waiting for review."
+  };
   const captured = run("node", [STOP_HOOK], {
     cwd: repo,
     env,
@@ -2090,6 +2096,14 @@ test("stop review sends repository changes from a turn that ends with a status u
   run("git", ["commit", "-m", "edit"], { cwd: repo });
   fs.writeFileSync(path.join(repo, "already-dirty.js"), "const existing = 22;\n");
   fs.writeFileSync(path.join(repo, "new notes.js"), "const notes = 1;\n");
+  const quotedInterruption = {
+    type: "assistant",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "[Request interrupted by user]" }]
+    }
+  };
+  fs.writeFileSync(transcriptPath, `${JSON.stringify(quotedInterruption)}\n`);
   const update = run("node", [STOP_HOOK], {
     cwd: repo,
     env,
@@ -2128,6 +2142,50 @@ test("stop review sends repository changes from a turn that ends with a status u
   assert.equal(unchanged.status, 0, unchanged.stderr);
   assert.equal(unchanged.stdout.trim(), "");
   assert.equal(fs.readFileSync(fakeStatePath, "utf8"), stateBeforeUnchangedTurn);
+});
+
+test("stop review refreshes the baseline after an interrupted turn", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const transcriptPath = path.join(binDir, "session.jsonl");
+  installFakeCodex(binDir, "adversarial-clean");
+  initGitRepo(repo);
+  const file = path.join(repo, "work.js");
+  fs.writeFileSync(file, "const value = 0;\n");
+  run("git", ["add", "work.js"], { cwd: repo });
+  const initial = run("git", ["commit", "-m", "init"], { cwd: repo });
+  assert.equal(initial.status, 0, initial.stderr);
+
+  const env = buildEnv(binDir);
+  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: repo, env });
+  assert.equal(setup.status, 0, setup.stderr);
+  const input = { cwd: repo, session_id: "sess-interrupted-turn", transcript_path: transcriptPath };
+  const hook = (hook_event_name, data) => {
+    const result = run("node", [STOP_HOOK], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({ ...input, hook_event_name, ...data })
+    });
+    assert.equal(result.status, 0, result.stderr);
+  };
+
+  hook("UserPromptSubmit", { prompt: "Update the example." });
+  fs.writeFileSync(file, "const value = 1;\n");
+  const interrupted = {
+    type: "user",
+    isSidechain: false,
+    message: {
+      role: "user",
+      content: [{ type: "text", text: "[Request interrupted by user for tool use]" }]
+    }
+  };
+  fs.writeFileSync(transcriptPath, `${JSON.stringify(interrupted)}\n`);
+
+  hook("UserPromptSubmit", { prompt: "Give me a status update." });
+  hook("Stop", { last_assistant_message: "The update is paused." });
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(state.lastTurnStart, undefined, "the interrupted turn's edits should not trigger a new review");
 });
 
 test("stop review inspects a submodule that was already dirty at the start of the turn", () => {

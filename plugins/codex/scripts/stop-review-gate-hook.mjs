@@ -179,7 +179,7 @@ function main() {
 
   if (input.hook_event_name === "UserPromptSubmit") {
     if (config.stopReviewGate) {
-      captureReviewBaseline(workspaceRoot, sessionId);
+      captureReviewBaseline(workspaceRoot, sessionId, input.transcript_path);
     }
     return;
   }

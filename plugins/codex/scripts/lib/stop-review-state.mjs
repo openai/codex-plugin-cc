@@ -7,6 +7,12 @@ import { readJsonFile, writeJsonFile } from "./fs.mjs";
 import { getReviewSnapshot } from "./git.mjs";
 import { resolveStateDir } from "./state.mjs";
 
+const TRANSCRIPT_TAIL_BYTES = 64 * 1024;
+const INTERRUPTION_MESSAGES = new Set([
+  "[Request interrupted by user]",
+  "[Request interrupted by user for tool use]"
+]);
+
 function snapshotPath(cwd, sessionId) {
   const hash = createHash("sha256").update(sessionId).digest("hex");
   return path.join(resolveStateDir(cwd), `stop-review-${hash}.json`);
@@ -20,21 +26,98 @@ function discardSnapshot(file) {
   }
 }
 
-export function captureReviewBaseline(cwd, sessionId) {
+function transcriptSize(transcriptPath) {
+  if (!transcriptPath) {
+    return null;
+  }
+  try {
+    return fs.statSync(transcriptPath).size;
+  } catch (error) {
+    return error.code === "ENOENT" ? 0 : null;
+  }
+}
+
+function hasNewInterruption(transcriptPath, before, end) {
+  if (!Number.isSafeInteger(before) || end === null || end === before) {
+    return false;
+  }
+  if (end < before) {
+    return true;
+  }
+
+  let fd;
+  try {
+    // An interruption marker is near the end of the transcript when the next
+    // prompt arrives. Bound the hook's read even for a long session.
+    const start = Math.max(before, end - TRANSCRIPT_TAIL_BYTES);
+    const bytes = Buffer.alloc(end - start);
+    fd = fs.openSync(transcriptPath, "r");
+    const length = fs.readSync(fd, bytes, 0, bytes.length, start);
+    return bytes.subarray(0, length).toString("utf8").split("\n").some((line) => {
+      if (!line.includes("[Request interrupted by user")) {
+        return false;
+      }
+      try {
+        const entry = JSON.parse(line);
+        if (entry.type !== "user" || entry.isSidechain || entry.message?.role !== "user") {
+          return false;
+        }
+        const content = entry.message.content;
+        const text = Array.isArray(content) && content.length === 1 && content[0]?.type === "text"
+          ? content[0].text
+          : content;
+        return INTERRUPTION_MESSAGES.has(text);
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+    }
+  }
+}
+
+export function captureReviewBaseline(cwd, sessionId, transcriptPath) {
   if (!sessionId) {
     return;
   }
   const file = snapshotPath(cwd, sessionId);
-  // Background subagent reports can fire UserPromptSubmit before the turn stops.
-  if (fs.existsSync(file)) {
-    return;
+  const transcriptOffset = transcriptSize(transcriptPath);
+  const replacing = fs.existsSync(file);
+  if (replacing) {
+    try {
+      const before = readJsonFile(file);
+      // Extra prompt events can arrive in the same turn. Only a subsequent
+      // interruption in the main transcript invalidates the saved baseline.
+      if (before && !hasNewInterruption(transcriptPath, before.transcriptOffset, transcriptOffset)) {
+        return;
+      }
+    } catch {
+      // Replace an unreadable baseline with a fresh one when possible.
+    }
+  }
+
+  let snapshot = null;
+  try {
+    snapshot = { ...getReviewSnapshot(cwd), transcriptOffset };
+  } catch {
+    if (!replacing) {
+      return;
+    }
+    // A failed capture must not keep attributing an interrupted turn's edits.
   }
   const tempFile = `${file}.${process.pid}.tmp`;
   try {
-    const snapshot = getReviewSnapshot(cwd);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     writeJsonFile(tempFile, snapshot);
-    fs.linkSync(tempFile, file);
+    if (replacing) {
+      fs.renameSync(tempFile, file);
+    } else {
+      fs.linkSync(tempFile, file);
+    }
   } catch {
     // Another hook may already have captured the baseline. If storage failed, Stop can still review.
   } finally {
