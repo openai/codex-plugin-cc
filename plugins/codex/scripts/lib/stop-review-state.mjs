@@ -131,6 +131,11 @@ export function clearReviewBaseline(cwd, sessionId) {
   }
 }
 
+function fileStamps(files) {
+  // A parent index and a nested linked worktree can refer to the same path.
+  return new Map(files.map(([name, stamp, prefix = ""]) => [`${prefix}\0${name}`, stamp]));
+}
+
 export function getTurnRepositoryChanges(cwd, sessionId) {
   if (!sessionId) {
     return null;
@@ -138,14 +143,25 @@ export function getTurnRepositoryChanges(cwd, sessionId) {
   try {
     const before = readJsonFile(snapshotPath(cwd, sessionId));
     const after = getReviewSnapshot(cwd);
-    const beforeFiles = new Map(before.files);
-    const afterFiles = new Map(after.files);
-    const files = [...new Set([...beforeFiles.keys(), ...afterFiles.keys()])]
-      .filter((name) => beforeFiles.get(name) !== afterFiles.get(name))
-      .sort();
+    const beforeFiles = fileStamps(before.files);
+    const afterFiles = fileStamps(after.files);
+    const changedFiles = [...new Set([...beforeFiles.keys(), ...afterFiles.keys()])]
+      .filter((key) => beforeFiles.get(key) !== afterFiles.get(key))
+      .map((key) => key.slice(key.indexOf("\0") + 1));
+    const files = [...new Set(changedFiles)].sort();
     const beforeInconclusive = before.inconclusivePaths ?? before.dirtySubmodules ?? [];
     const inconclusivePaths = [...new Set([...beforeInconclusive, ...after.inconclusivePaths])].sort();
-    return { beforeHead: before.head, afterHead: after.head, files, inconclusivePaths };
+    const beforeHeads = new Map(before.worktreeHeads);
+    const afterHeads = new Map(after.worktreeHeads);
+    const worktreeChanges = [...new Set([...beforeHeads.keys(), ...afterHeads.keys()])]
+      .filter((name) => beforeHeads.get(name) !== afterHeads.get(name))
+      .sort()
+      .map((name) => ({
+        path: name,
+        beforeHead: beforeHeads.get(name) ?? null,
+        afterHead: afterHeads.get(name) ?? null
+      }));
+    return { beforeHead: before.head, afterHead: after.head, files, inconclusivePaths, worktreeChanges };
   } catch {
     return null;
   }

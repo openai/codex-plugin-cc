@@ -72,6 +72,12 @@ function formatRepositoryChanges(changes) {
       lines.push(`Git HEAD was removed: ${changes.beforeHead}`);
     }
   }
+  if (changes.worktreeChanges.length) {
+    const details = JSON.stringify(changes.worktreeChanges);
+    lines.push(Buffer.byteLength(details) <= 24 * 1024
+      ? `Linked worktree HEAD changes: ${details}. Inspect each listed worktree's Git history.`
+      : `HEAD changes observed in ${changes.worktreeChanges.length} linked worktrees. Use Git's worktree list to inspect them.`);
+  }
   if (changes.files.length) {
     const names = JSON.stringify(changes.files);
     lines.push(Buffer.byteLength(names) <= 24 * 1024
@@ -201,6 +207,7 @@ function main() {
     changes &&
     changes.beforeHead === changes.afterHead &&
     changes.files.length === 0 &&
+    changes.worktreeChanges.length === 0 &&
     changes.inconclusivePaths.length === 0
   ) {
     clearReviewBaseline(workspaceRoot, sessionId);

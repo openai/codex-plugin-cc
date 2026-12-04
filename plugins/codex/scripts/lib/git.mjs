@@ -132,16 +132,19 @@ export function getWorkingTreeState(cwd) {
   };
 }
 
-export function getReviewSnapshot(cwd) {
-  const status = gitChecked(cwd, [
+function readReviewTree(cwd, prefix, linkedPaths) {
+  const result = gitChecked(cwd, [
     "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
     "--no-renames", "--ignore-submodules=none", "--untracked-files=all", "-z"
-  ]).stdout;
+  ]);
+  if (result.signal) {
+    throw new Error(formatCommandFailure(result));
+  }
   const headPrefix = "# branch.oid ";
   let head = null;
   const files = [];
   const inconclusivePaths = [];
-  for (const entry of status.split("\0")) {
+  for (const entry of result.stdout.split("\0")) {
     if (entry.startsWith(headPrefix)) {
       const oid = entry.slice(headPrefix.length);
       head = oid === "(initial)" ? null : oid;
@@ -153,13 +156,18 @@ export function getReviewSnapshot(cwd) {
     }
     const fields = entry.split(" ");
     const name = fields.slice(pathStart).join(" ");
+    const reviewPath = prefix + name;
     // With all untracked files listed, Git still reports an embedded repository
     // as a directory. Neither that entry nor a changed submodule's status flags
     // can show another in-place edit inside its working tree.
     const untrackedDirectory = entry[0] === "?" && name.endsWith("/");
+    if (untrackedDirectory && linkedPaths.has(reviewPath)) {
+      // The registered worktree gets its own snapshot below.
+      continue;
+    }
     const changedSubmodule = entry[0] !== "?" && fields[2].startsWith("S") && fields[2] !== "S...";
     if (untrackedDirectory || changedSubmodule) {
-      inconclusivePaths.push(name);
+      inconclusivePaths.push(reviewPath);
     }
     let stamp = "";
     try {
@@ -170,9 +178,89 @@ export function getReviewSnapshot(cwd) {
         throw error;
       }
     }
-    files.push([name, `${entry}\0${stamp}`]);
+    files.push([reviewPath, `${entry}\0${stamp}`, prefix]);
   }
   return { head, files, inconclusivePaths };
+}
+
+function relativeWithinWorkspace(root, directory) {
+  const relative = path.relative(root, directory);
+  if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    return null;
+  }
+  return relative.split(path.sep).join("/");
+}
+
+export function getReviewSnapshot(cwd) {
+  const root = fs.realpathSync.native(cwd);
+  const listed = git(root, ["worktree", "list", "--porcelain", "-z"]);
+  if (listed.error) {
+    throw listed.error;
+  }
+  if (listed.signal) {
+    throw new Error(formatCommandFailure(listed));
+  }
+  const worktreePrefix = "worktree ";
+  if (listed.status !== 0) {
+    // Older Git can establish that this is a single-worktree repository,
+    // but its line format is ambiguous for paths containing newlines.
+    const fallback = gitChecked(root, ["worktree", "list", "--porcelain"]);
+    if (fallback.signal) {
+      throw new Error(formatCommandFailure(fallback));
+    }
+    const parent = readReviewTree(root, "", new Set());
+    const records = fallback.stdout.split("\n").filter((line) => line.startsWith(worktreePrefix));
+    if (records.length !== 1) {
+      parent.inconclusivePaths.push(".");
+    }
+    return { ...parent, worktreeHeads: [] };
+  }
+
+  const linkedWorktrees = new Map();
+  const unavailable = [];
+  for (const field of listed.stdout.split("\0")) {
+    if (!field.startsWith(worktreePrefix)) {
+      continue;
+    }
+    const directory = field.slice(worktreePrefix.length);
+    try {
+      const location = fs.realpathSync.native(directory);
+      const relative = relativeWithinWorkspace(root, location);
+      if (relative) {
+        linkedWorktrees.set(relative, location);
+      }
+    } catch (error) {
+      const relative = relativeWithinWorkspace(root, directory);
+      if (relative && error.code !== "ENOENT") {
+        unavailable.push(`${relative}/`);
+      }
+    }
+  }
+
+  const linkedPaths = new Set([...linkedWorktrees.keys()].map((relative) => `${relative}/`));
+  const parent = readReviewTree(root, "", linkedPaths);
+  const files = [parent.files];
+  const inconclusivePaths = [parent.inconclusivePaths, unavailable];
+  const worktreeHeads = [];
+  for (const [relative, location] of linkedWorktrees) {
+    const prefix = `${relative}/`;
+    try {
+      // A removed .git pointer must not make Git inspect the parent checkout.
+      if (!fs.existsSync(path.join(location, ".git"))) {
+        unavailable.push(prefix);
+        continue;
+      }
+      const child = readReviewTree(location, prefix, linkedPaths);
+      files.push(child.files);
+      inconclusivePaths.push(child.inconclusivePaths);
+      worktreeHeads.push([relative, child.head]);
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        unavailable.push(prefix);
+      }
+    }
+  }
+  return { head: parent.head, files: files.flat(), inconclusivePaths: inconclusivePaths.flat(), worktreeHeads };
 }
 
 export function resolveReviewTarget(cwd, options = {}) {

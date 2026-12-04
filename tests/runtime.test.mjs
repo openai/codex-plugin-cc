@@ -2238,7 +2238,7 @@ test("stop review inspects a submodule that was already dirty at the start of th
   assert.equal(fs.readFileSync(statePath, "utf8"), reviewedState);
 });
 
-test("stop review inspects an untracked nested worktree", () => {
+test("stop review inspects an untracked nested repository", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   installFakeCodex(binDir, "adversarial-clean");
@@ -2249,8 +2249,13 @@ test("stop review inspects an untracked nested worktree", () => {
   const committed = run("git", ["commit", "-m", "init"], { cwd: repo });
   assert.equal(committed.status, 0, committed.stderr);
   const worktree = ".claude/worktrees/topic";
-  const added = run("git", ["worktree", "add", "--detach", worktree, "HEAD"], { cwd: repo });
-  assert.equal(added.status, 0, added.stderr);
+  const nested = path.join(repo, worktree);
+  fs.mkdirSync(nested, { recursive: true });
+  initGitRepo(nested);
+  fs.writeFileSync(path.join(nested, "work.js"), "const value = 0;\n");
+  run("git", ["add", "work.js"], { cwd: nested });
+  const nestedCommit = run("git", ["commit", "-m", "init nested"], { cwd: nested });
+  assert.equal(nestedCommit.status, 0, nestedCommit.stderr);
   const status = run("git", ["status", "--porcelain=v2", "--untracked-files=all"], { cwd: repo });
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /\? \.claude\/worktrees\/topic\//);
@@ -2281,6 +2286,77 @@ test("stop review inspects an untracked nested worktree", () => {
   const { lastTurnStart } = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
   assert.match(lastTurnStart?.prompt ?? "", /Changes could not be ruled out inside these repository paths: \["\.claude\/worktrees\/topic\/"\]/);
 });
+
+for (const ignored of [true, false]) {
+  const visibility = ignored ? "ignored" : "untracked";
+  test(`stop review compares the Git state of an ${visibility} linked worktree`, () => {
+    const repo = makeTempDir();
+    const outside = makeTempDir();
+    const binDir = makeTempDir();
+    const worktree = ".claude/worktrees/nested path";
+    const nested = path.join(repo, worktree);
+    installFakeCodex(binDir, "adversarial-clean");
+    initGitRepo(repo);
+
+    const git = (args, cwd = repo) => {
+      const result = run("git", args, { cwd, shell: false });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    fs.writeFileSync(path.join(repo, "work.js"), "const value = 0;\n");
+    fs.writeFileSync(path.join(repo, ".gitignore"), ignored ? ".claude/worktrees/\n" : "");
+    git(["add", "work.js", ".gitignore"]);
+    git(["commit", "-m", "init"]);
+    const alias = path.join(makeTempDir(), "workspace alias");
+    fs.symlinkSync(repo, alias, "junction");
+    const registeredPath = ignored ? path.join(alias, worktree) : worktree;
+    git(["worktree", "add", "--detach", registeredPath, "HEAD"]);
+    git(["worktree", "add", "--detach", outside, "HEAD"]);
+    const parentStatus = git(["status", "--porcelain=v2", "--untracked-files=all"]);
+    assert.equal(parentStatus.includes(worktree), !ignored);
+
+    const env = buildEnv(binDir);
+    const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: repo, env });
+    assert.equal(setup.status, 0, setup.stderr);
+    const hook = (hook_event_name) => {
+      const result = run("node", [STOP_HOOK], {
+        cwd: repo,
+        env,
+        input: JSON.stringify({ cwd: repo, session_id: "sess-linked-worktree", hook_event_name })
+      });
+      assert.equal(result.status, 0, result.stderr);
+    };
+    const statePath = path.join(binDir, "fake-codex-state.json");
+    const readReview = () => JSON.parse(fs.readFileSync(statePath, "utf8")).lastTurnStart?.prompt ?? "";
+
+    // The file is already dirty at the start. A second in-place edit must still be visible.
+    const work = path.join(nested, "work.js");
+    fs.writeFileSync(work, "const value = 1;\n");
+    hook("UserPromptSubmit");
+    fs.writeFileSync(work, "const value = 2;\n");
+    hook("Stop");
+    assert.ok(readReview().includes(`Working-tree or index paths changed: ["${worktree}/work.js"]`));
+
+    // A linked worktree outside the current workspace is outside this review's scope.
+    const reviewedState = fs.readFileSync(statePath, "utf8");
+    hook("UserPromptSubmit");
+    fs.writeFileSync(path.join(outside, "work.js"), "const value = 3;\n");
+    hook("Stop");
+    assert.equal(fs.readFileSync(statePath, "utf8"), reviewedState);
+
+    git(["commit", "-am", "save edit"], nested);
+    const beforeHead = git(["rev-parse", "HEAD"], nested);
+    hook("UserPromptSubmit");
+    git(["commit", "--allow-empty", "-m", "change HEAD without changing files"], nested);
+    const afterHead = git(["rev-parse", "HEAD"], nested);
+    hook("Stop");
+    const prompt = readReview();
+    assert.match(prompt, /Linked worktree HEAD changes/);
+    assert.ok(prompt.includes(worktree));
+    assert.ok(prompt.includes(beforeHead));
+    assert.ok(prompt.includes(afterHead));
+  });
+}
 
 test("stop hook does not block when Codex is unavailable even if the review gate is enabled", () => {
   const repo = makeTempDir();

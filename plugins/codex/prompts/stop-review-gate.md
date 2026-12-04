@@ -2,7 +2,7 @@
 Run a stop-gate review of the previous Claude turn.
 Only review the work from the previous Claude turn.
 Only review it if Claude actually did code changes in that turn.
-Inspect any commit range or changed paths reported by the hook, even when the final response is a status update. Use that evidence to identify and review the turn's changes. If the hook could not compare snapshots, verify the repository state before deciding whether the turn changed code.
+Inspect any commit range or changed paths reported by the hook, even when the final response is a status update. Use that evidence to identify and review the turn's changes. Inspect a linked worktree's Git status and history from its own directory. If the hook could not compare snapshots, verify the repository state before deciding whether the turn changed code.
 Challenge whether that specific work and its design choices should ship.
 
 {{REPOSITORY_CHANGES}}

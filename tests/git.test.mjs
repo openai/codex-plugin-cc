@@ -4,6 +4,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { collectReviewContext, resolveReviewTarget } from "../plugins/codex/scripts/lib/git.mjs";
+import {
+  captureReviewBaseline,
+  clearReviewBaseline,
+  getTurnRepositoryChanges
+} from "../plugins/codex/scripts/lib/stop-review-state.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 
 test("resolveReviewTarget prefers working tree when repo is dirty", () => {
@@ -209,4 +214,37 @@ test("collectReviewContext keeps untracked file content in lightweight working t
   assert.doesNotMatch(context.content, /TRACKED_MARKER_[AB]/);
   assert.match(context.content, /## Untracked Files/);
   assert.match(context.content, /UNTRACKED_RISK_MARKER/);
+});
+
+test("stop review retains parent index changes at paths shared with a linked worktree", (t) => {
+  const cwd = makeTempDir();
+  const sessionId = "overlapping-index-path";
+  initGitRepo(cwd);
+  t.after(() => clearReviewBaseline(cwd, sessionId));
+
+  const git = (args) => {
+    const result = run("git", args, { cwd, shell: false });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  fs.writeFileSync(path.join(cwd, "work.js"), "const value = 0;\n");
+  git(["add", "work.js"]);
+  git(["commit", "-m", "initial commit"]);
+  const initial = git(["rev-parse", "HEAD"]);
+
+  const nested = path.join(cwd, "nested");
+  fs.mkdirSync(nested);
+  const file = path.join(nested, "work.js");
+  fs.copyFileSync(path.join(cwd, "work.js"), file);
+  git(["add", "nested/work.js"]);
+  git(["commit", "-m", "track nested path in parent"]);
+  fs.unlinkSync(file);
+  fs.rmdirSync(nested);
+
+  git(["worktree", "add", "--detach", "nested", initial]);
+  fs.writeFileSync(file, "const value = 1;\n");
+  captureReviewBaseline(cwd, sessionId);
+  git(["add", "--", "nested/work.js"]);
+
+  assert.deepEqual(getTurnRepositoryChanges(cwd, sessionId)?.files, ["nested/work.js"]);
 });
