@@ -108,6 +108,29 @@ export function captureReviewBaseline(cwd, sessionId, transcriptPath) {
     // a repository that already contains this turn's edits as a baseline.
     snapshot = { unavailable: true, transcriptOffset };
   }
+  writeReviewBaseline(file, snapshot, replacing);
+}
+
+export function preserveUnavailableReviewBaseline(cwd, sessionId, transcriptPath) {
+  if (!sessionId) {
+    return;
+  }
+  const file = snapshotPath(cwd, sessionId);
+  const replacing = fs.existsSync(file);
+  if (replacing) {
+    try {
+      const before = readJsonFile(file);
+      if (before?.unavailable || Array.isArray(before?.files)) {
+        return;
+      }
+    } catch {
+      // An unreadable snapshot cannot be the starting point for this turn.
+    }
+  }
+  writeReviewBaseline(file, { unavailable: true, transcriptOffset: transcriptSize(transcriptPath) }, replacing);
+}
+
+function writeReviewBaseline(file, snapshot, replacing) {
   const tempFile = `${file}.${process.pid}.tmp`;
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });

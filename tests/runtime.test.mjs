@@ -2144,6 +2144,55 @@ test("stop review sends repository changes from a turn that ends with a status u
   assert.equal(fs.readFileSync(fakeStatePath, "utf8"), stateBeforeUnchangedTurn);
 });
 
+test("stop review rechecks a blocked turn after a background prompt when enabled mid-turn", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const transcriptPath = path.join(binDir, "session.jsonl");
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "work.js"), "const value = 0;\n");
+  run("git", ["add", "work.js"], { cwd: repo });
+  const committed = run("git", ["commit", "-m", "init"], { cwd: repo });
+  assert.equal(committed.status, 0, committed.stderr);
+
+  const env = buildEnv(binDir);
+  const input = { cwd: repo, session_id: "sess-enable-mid-turn", transcript_path: transcriptPath };
+  const hook = (hook_event_name, data) => {
+    const result = run("node", [STOP_HOOK], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({ ...input, hook_event_name, ...data })
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  hook("UserPromptSubmit", { prompt: "Edit the example." });
+  fs.writeFileSync(path.join(repo, "work.js"), "const value = 1;\n");
+  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: repo, env });
+  assert.equal(setup.status, 0, setup.stderr);
+
+  const first = hook("Stop", { last_assistant_message: "The edit is ready." });
+  assert.equal(JSON.parse(first).decision, "block");
+  hook("UserPromptSubmit", { prompt: "A background task finished." });
+  const second = hook("Stop", { last_assistant_message: "The edit is still ready." });
+  assert.ok(second, "the background prompt must not bypass a blocked review");
+  assert.equal(JSON.parse(second).decision, "block");
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  const reviewed = fs.readFileSync(fakeStatePath, "utf8");
+  const { lastTurnStart } = JSON.parse(reviewed);
+  assert.match(lastTurnStart.prompt, /No before-turn Git snapshot is available/);
+  assert.match(lastTurnStart.prompt, /The edit is still ready/);
+
+  const interruption = {
+    type: "user",
+    message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] }
+  };
+  fs.writeFileSync(transcriptPath, `${JSON.stringify(interruption)}\n`);
+  hook("UserPromptSubmit", { prompt: "Give me a status update." });
+  assert.equal(hook("Stop", { last_assistant_message: "The edit is paused." }), "");
+  assert.equal(fs.readFileSync(fakeStatePath, "utf8"), reviewed);
+});
+
 test("stop review preserves a failed baseline when Git is initialized during a turn", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();

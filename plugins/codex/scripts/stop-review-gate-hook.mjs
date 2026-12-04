@@ -11,7 +11,12 @@ import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import { getConfig, listJobs } from "./lib/state.mjs";
 import { sortJobsNewestFirst } from "./lib/job-control.mjs";
 import { SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
-import { captureReviewBaseline, clearReviewBaseline, getTurnRepositoryChanges } from "./lib/stop-review-state.mjs";
+import {
+  captureReviewBaseline,
+  clearReviewBaseline,
+  getTurnRepositoryChanges,
+  preserveUnavailableReviewBaseline
+} from "./lib/stop-review-state.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
 const STOP_REVIEW_TIMEOUT_MS = 15 * 60 * 1000;
@@ -223,6 +228,11 @@ function main() {
     return;
   }
 
+  if (!changes) {
+    // A blocked fallback review leaves the turn open. Reserve its baseline
+    // before starting the review so a background prompt cannot capture it late.
+    preserveUnavailableReviewBaseline(workspaceRoot, sessionId, input.transcript_path);
+  }
   const review = runStopReview(cwd, input, changes);
   if (!review.ok) {
     emitDecision({
