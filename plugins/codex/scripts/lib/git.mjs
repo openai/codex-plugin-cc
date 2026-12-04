@@ -132,6 +132,39 @@ export function getWorkingTreeState(cwd) {
   };
 }
 
+export function getReviewSnapshot(cwd) {
+  const status = gitChecked(cwd, [
+    "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
+    "--no-renames", "--untracked-files=all", "-z"
+  ]).stdout;
+  const headPrefix = "# branch.oid ";
+  let head = null;
+  const files = [];
+  for (const entry of status.split("\0")) {
+    if (entry.startsWith(headPrefix)) {
+      const oid = entry.slice(headPrefix.length);
+      head = oid === "(initial)" ? null : oid;
+      continue;
+    }
+    const pathStart = { "1": 8, u: 10, "?": 1 }[entry[0]];
+    if (pathStart === undefined) {
+      continue;
+    }
+    const name = entry.split(" ").slice(pathStart).join(" ");
+    let stamp = "";
+    try {
+      const stats = fs.lstatSync(path.join(cwd, name), { bigint: true });
+      stamp = `${stats.mode}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`;
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        throw error;
+      }
+    }
+    files.push([name, `${entry}\0${stamp}`]);
+  }
+  return { head, files };
+}
+
 export function resolveReviewTarget(cwd, options = {}) {
   ensureGitRepository(cwd);
 

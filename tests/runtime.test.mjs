@@ -2061,6 +2061,75 @@ test("stop hook allows the stop when the review gate is enabled and the stop-tim
   assert.equal(allowed.stdout.trim(), "");
 });
 
+test("stop review sends repository changes from a turn that ends with a status update", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "adversarial-clean");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "work.js"), "const value = 0;\n");
+  fs.writeFileSync(path.join(repo, "already-dirty.js"), "const existing = 0;\n");
+  run("git", ["add", "work.js", "already-dirty.js"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  const { stdout: originalHead } = run("git", ["rev-parse", "HEAD"], { cwd: repo });
+  const env = buildEnv(binDir);
+  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: repo, env });
+  assert.equal(setup.status, 0, setup.stderr);
+
+  fs.writeFileSync(path.join(repo, "already-dirty.js"), "const existing = 1;\n");
+  fs.writeFileSync(path.join(repo, "untouched.js"), "const unrelated = 0;\n");
+  const input = { cwd: repo, session_id: "sess-stop-review", last_assistant_message: "Tests pass, waiting for review." };
+  const captured = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env,
+    input: JSON.stringify({ ...input, hook_event_name: "UserPromptSubmit" })
+  });
+  assert.equal(captured.status, 0, captured.stderr);
+
+  fs.writeFileSync(path.join(repo, "work.js"), "const value = 1;\n");
+  run("git", ["add", "work.js"], { cwd: repo });
+  run("git", ["commit", "-m", "edit"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "already-dirty.js"), "const existing = 22;\n");
+  fs.writeFileSync(path.join(repo, "new notes.js"), "const notes = 1;\n");
+  const update = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env,
+    input: JSON.stringify({ ...input, hook_event_name: "UserPromptSubmit", prompt: "A background task finished." })
+  });
+  assert.equal(update.status, 0, update.stderr);
+  const { stdout: updatedHead } = run("git", ["rev-parse", "HEAD"], { cwd: repo });
+  const stopped = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env,
+    input: JSON.stringify({ ...input, hook_event_name: "Stop" })
+  });
+  assert.equal(stopped.status, 0, stopped.stderr);
+
+  const { lastTurnStart: { prompt } } = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.match(prompt, /Repository changes observed during this turn/);
+  assert.match(prompt, new RegExp(`${originalHead.trim()}\\.\\.${updatedHead.trim()}`));
+  assert.match(prompt, /already-dirty\.js/);
+  assert.match(prompt, /new notes\.js/);
+  assert.doesNotMatch(prompt, /untouched\.js/);
+  assert.match(prompt, /Tests pass, waiting for review\./);
+
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  const stateBeforeUnchangedTurn = fs.readFileSync(fakeStatePath, "utf8");
+  const newTurn = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env,
+    input: JSON.stringify({ ...input, hook_event_name: "UserPromptSubmit" })
+  });
+  assert.equal(newTurn.status, 0, newTurn.stderr);
+  const unchanged = run("node", [STOP_HOOK], {
+    cwd: repo,
+    env,
+    input: JSON.stringify({ ...input, hook_event_name: "Stop" })
+  });
+  assert.equal(unchanged.status, 0, unchanged.stderr);
+  assert.equal(unchanged.stdout.trim(), "");
+  assert.equal(fs.readFileSync(fakeStatePath, "utf8"), stateBeforeUnchangedTurn);
+});
+
 test("stop hook does not block when Codex is unavailable even if the review gate is enabled", () => {
   const repo = makeTempDir();
   initGitRepo(repo);
