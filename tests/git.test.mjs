@@ -4,6 +4,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { collectReviewContext, resolveReviewTarget } from "../plugins/codex/scripts/lib/git.mjs";
+import {
+  captureReviewBaseline,
+  clearReviewBaseline,
+  getTurnRepositoryChanges
+} from "../plugins/codex/scripts/lib/stop-review-state.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 
 test("resolveReviewTarget prefers working tree when repo is dirty", () => {
@@ -209,4 +214,115 @@ test("collectReviewContext keeps untracked file content in lightweight working t
   assert.doesNotMatch(context.content, /TRACKED_MARKER_[AB]/);
   assert.match(context.content, /## Untracked Files/);
   assert.match(context.content, /UNTRACKED_RISK_MARKER/);
+});
+
+test("stop review retains parent index changes at paths shared with a linked worktree", (t) => {
+  const cwd = makeTempDir();
+  const sessionId = "overlapping-index-path";
+  initGitRepo(cwd);
+  t.after(() => clearReviewBaseline(cwd, sessionId));
+
+  const git = (args) => {
+    const result = run("git", args, { cwd, shell: false });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  fs.writeFileSync(path.join(cwd, "work.js"), "const value = 0;\n");
+  git(["add", "work.js"]);
+  git(["commit", "-m", "initial commit"]);
+  const initial = git(["rev-parse", "HEAD"]);
+
+  const nested = path.join(cwd, "nested");
+  fs.mkdirSync(nested);
+  const file = path.join(nested, "work.js");
+  fs.copyFileSync(path.join(cwd, "work.js"), file);
+  git(["add", "nested/work.js"]);
+  git(["commit", "-m", "track nested path in parent"]);
+  fs.unlinkSync(file);
+  fs.rmdirSync(nested);
+
+  git(["worktree", "add", "--detach", "nested", initial]);
+  fs.writeFileSync(file, "const value = 1;\n");
+  captureReviewBaseline(cwd, sessionId);
+  git(["add", "--", "nested/work.js"]);
+
+  assert.deepEqual(getTurnRepositoryChanges(cwd, sessionId)?.files, ["nested/work.js"]);
+});
+
+test("a slow interrupted-turn refresh cannot overwrite another process's fresh baseline", (t) => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  const sessionId = "overlapping-refresh";
+  const transcriptPath = path.join(makeTempDir(), "session.jsonl");
+  t.after(() => clearReviewBaseline(cwd, sessionId));
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+  fs.writeFileSync(transcriptPath, JSON.stringify({
+    type: "user", message: { role: "user", content: "[Request interrupted by user]" }
+  }) + "\n");
+
+  // Pause this hook after it reads the old baseline. Let a second hook finish
+  // and Claude edit the tree before the first hook takes its Git snapshot.
+  const read = fs.readFileSync;
+  let refreshed;
+  const stub = t.mock.method(fs, "readFileSync", (file, ...args) => {
+    const data = read(file, ...args);
+    if (typeof file === "string" && path.basename(file).startsWith("stop-review-")) {
+      stub.mock.restore();
+      const moduleUrl = new URL("../plugins/codex/scripts/lib/stop-review-state.mjs", import.meta.url);
+      refreshed = run(process.execPath, ["--input-type=module", "-e",
+        `import { captureReviewBaseline } from ${JSON.stringify(moduleUrl.href)};
+         captureReviewBaseline(...process.argv.slice(1));`,
+        cwd, sessionId, transcriptPath
+      ], { shell: false });
+      fs.writeFileSync(path.join(cwd, "work.js"), "const value = 1;\n");
+    }
+    return data;
+  });
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+  assert.equal(refreshed?.status, 0, refreshed?.stderr);
+  assert.deepEqual(getTurnRepositoryChanges(cwd, sessionId)?.files, ["work.js"]);
+});
+
+test("an unfinished replacement forces review until the baseline is cleared", (t) => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  const sessionId = "interrupted-replacement";
+  const transcriptPath = path.join(makeTempDir(), "session.jsonl");
+  t.after(() => clearReviewBaseline(cwd, sessionId));
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+  fs.writeFileSync(transcriptPath, JSON.stringify({
+    type: "user", message: { role: "user", content: "[Request interrupted by user]" }
+  }) + "\n");
+  const rename = t.mock.method(fs, "renameSync", () => { throw new Error("replacement failed"); });
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+  rename.mock.restore();
+  assert.equal(getTurnRepositoryChanges(cwd, sessionId), null);
+  const [claim] = rename.mock.calls[0].arguments;
+  clearReviewBaseline(cwd, sessionId);
+  assert.equal(fs.existsSync(claim), false);
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+  assert.deepEqual(getTurnRepositoryChanges(cwd, sessionId)?.files, []);
+});
+
+test("an interruption clears an unavailable baseline before the next turn", (t) => {
+  const cwd = makeTempDir();
+  const transcriptPath = path.join(makeTempDir(), "session.jsonl");
+  const sessionId = "interrupted-missing-baseline";
+  t.after(() => clearReviewBaseline(cwd, sessionId));
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+
+  initGitRepo(cwd);
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+  assert.equal(getTurnRepositoryChanges(cwd, sessionId), null);
+
+  const entry = {
+    type: "user",
+    message: {
+      role: "user",
+      content: [{ type: "text", text: "[Request interrupted by user]" }]
+    }
+  };
+  fs.writeFileSync(transcriptPath, `${JSON.stringify(entry)}\n`);
+  captureReviewBaseline(cwd, sessionId, transcriptPath);
+  assert.deepEqual(getTurnRepositoryChanges(cwd, sessionId)?.files, []);
 });
