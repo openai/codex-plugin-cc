@@ -2105,7 +2105,7 @@ test("stop review sends repository changes from a turn that ends with a status u
   assert.equal(stopped.status, 0, stopped.stderr);
 
   const { lastTurnStart: { prompt } } = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
-  assert.match(prompt, /Repository changes observed during this turn/);
+  assert.match(prompt, /Repository state observed during this turn/);
   assert.match(prompt, new RegExp(`${originalHead.trim()}\\.\\.${updatedHead.trim()}`));
   assert.match(prompt, /already-dirty\.js/);
   assert.match(prompt, /new notes\.js/);
@@ -2128,6 +2128,56 @@ test("stop review sends repository changes from a turn that ends with a status u
   assert.equal(unchanged.status, 0, unchanged.stderr);
   assert.equal(unchanged.stdout.trim(), "");
   assert.equal(fs.readFileSync(fakeStatePath, "utf8"), stateBeforeUnchangedTurn);
+});
+
+test("stop review inspects a submodule that was already dirty at the start of the turn", () => {
+  const repo = makeTempDir();
+  const source = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "adversarial-clean");
+  initGitRepo(repo);
+  initGitRepo(source);
+
+  fs.writeFileSync(path.join(source, "work.js"), "const value = 0;\n");
+  const initial = run("git", ["add", "work.js"], { cwd: source });
+  assert.equal(initial.status, 0, initial.stderr);
+  const committed = run("git", ["commit", "-m", "init submodule"], { cwd: source });
+  assert.equal(committed.status, 0, committed.stderr);
+  const added = run("git", ["-c", "protocol.file.allow=always", "submodule", "add", source, "nested"], { cwd: repo });
+  assert.equal(added.status, 0, added.stderr);
+  const recorded = run("git", ["commit", "-m", "add submodule"], { cwd: repo });
+  assert.equal(recorded.status, 0, recorded.stderr);
+
+  const env = buildEnv(binDir);
+  const setup = run("node", [SCRIPT, "setup", "--enable-review-gate", "--json"], { cwd: repo, env });
+  assert.equal(setup.status, 0, setup.stderr);
+  const hook = (hook_event_name) => {
+    const result = run("node", [STOP_HOOK], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({ cwd: repo, session_id: "sess-dirty-submodule", hook_event_name })
+    });
+    assert.equal(result.status, 0, result.stderr);
+  };
+
+  const ignored = run("git", ["config", "submodule.nested.ignore", "all"], { cwd: repo });
+  assert.equal(ignored.status, 0, ignored.stderr);
+  const work = path.join(repo, "nested", "work.js");
+  const statePath = path.join(binDir, "fake-codex-state.json");
+  fs.writeFileSync(work, "const value = 1;\n");
+  hook("UserPromptSubmit");
+  fs.writeFileSync(work, "const value = 2;\n");
+  hook("Stop");
+
+  assert.ok(fs.existsSync(statePath), "expected the dirty submodule to trigger a review");
+  const reviewedState = fs.readFileSync(statePath, "utf8");
+  const { lastTurnStart } = JSON.parse(reviewedState);
+  assert.match(lastTurnStart?.prompt ?? "", /Submodule changes could not be ruled out: \["nested"\]/);
+
+  fs.writeFileSync(work, "const value = 0;\n");
+  hook("UserPromptSubmit");
+  hook("Stop");
+  assert.equal(fs.readFileSync(statePath, "utf8"), reviewedState);
 });
 
 test("stop hook does not block when Codex is unavailable even if the review gate is enabled", () => {

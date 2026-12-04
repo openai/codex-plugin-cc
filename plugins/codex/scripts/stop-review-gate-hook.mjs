@@ -62,7 +62,7 @@ function formatRepositoryChanges(changes) {
   if (!changes) {
     return "No before-turn Git snapshot is available. Verify the scope of any edits before deciding.";
   }
-  const lines = ["Repository changes observed during this turn:"];
+  const lines = ["Repository state observed during this turn:"];
   if (changes.beforeHead !== changes.afterHead) {
     if (changes.beforeHead && changes.afterHead) {
       lines.push(`Git HEAD changed: ${changes.beforeHead}..${changes.afterHead}`);
@@ -77,6 +77,12 @@ function formatRepositoryChanges(changes) {
     lines.push(Buffer.byteLength(names) <= 24 * 1024
       ? `Working-tree or index paths changed: ${names}`
       : `${changes.files.length} working-tree or index paths changed. Inspect Git status for details.`);
+  }
+  if (changes.dirtySubmodules.length) {
+    const names = JSON.stringify(changes.dirtySubmodules);
+    lines.push(Buffer.byteLength(names) <= 24 * 1024
+      ? `Submodule changes could not be ruled out: ${names}. Inspect these working trees before deciding.`
+      : `Submodule changes could not be ruled out for ${changes.dirtySubmodules.length} paths. Inspect submodule status before deciding.`);
   }
   return lines.join("\n");
 }
@@ -191,7 +197,12 @@ function main() {
   }
 
   const changes = getTurnRepositoryChanges(workspaceRoot, sessionId);
-  if (changes && changes.beforeHead === changes.afterHead && changes.files.length === 0) {
+  if (
+    changes &&
+    changes.beforeHead === changes.afterHead &&
+    changes.files.length === 0 &&
+    changes.dirtySubmodules.length === 0
+  ) {
     clearReviewBaseline(workspaceRoot, sessionId);
     logNote(runningTaskNote);
     return;

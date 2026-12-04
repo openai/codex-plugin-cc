@@ -135,11 +135,12 @@ export function getWorkingTreeState(cwd) {
 export function getReviewSnapshot(cwd) {
   const status = gitChecked(cwd, [
     "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
-    "--no-renames", "--untracked-files=all", "-z"
+    "--no-renames", "--ignore-submodules=none", "--untracked-files=all", "-z"
   ]).stdout;
   const headPrefix = "# branch.oid ";
   let head = null;
   const files = [];
+  const dirtySubmodules = [];
   for (const entry of status.split("\0")) {
     if (entry.startsWith(headPrefix)) {
       const oid = entry.slice(headPrefix.length);
@@ -150,7 +151,13 @@ export function getReviewSnapshot(cwd) {
     if (pathStart === undefined) {
       continue;
     }
-    const name = entry.split(" ").slice(pathStart).join(" ");
+    const fields = entry.split(" ");
+    const name = fields.slice(pathStart).join(" ");
+    // Porcelain v2 reports submodule changes as S<c><m><u>. Directory stats
+    // cannot detect a second in-place edit while those flags stay the same.
+    if (entry[0] !== "?" && fields[2].startsWith("S") && fields[2] !== "S...") {
+      dirtySubmodules.push(name);
+    }
     let stamp = "";
     try {
       const stats = fs.lstatSync(path.join(cwd, name), { bigint: true });
@@ -162,7 +169,7 @@ export function getReviewSnapshot(cwd) {
     }
     files.push([name, `${entry}\0${stamp}`]);
   }
-  return { head, files };
+  return { head, files, dirtySubmodules };
 }
 
 export function resolveReviewTarget(cwd, options = {}) {

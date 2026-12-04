@@ -60,7 +60,8 @@ export function getTurnRepositoryChanges(cwd, sessionId) {
     const files = [...new Set([...beforeFiles.keys(), ...afterFiles.keys()])]
       .filter((name) => beforeFiles.get(name) !== afterFiles.get(name))
       .sort();
-    return { beforeHead: before.head, afterHead: after.head, files };
+    const dirtySubmodules = [...new Set([...(before.dirtySubmodules ?? []), ...after.dirtySubmodules])].sort();
+    return { beforeHead: before.head, afterHead: after.head, files, dirtySubmodules };
   } catch {
     return null;
   }
