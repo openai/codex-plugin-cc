@@ -10,7 +10,7 @@ export const MODEL_TIERS = Object.freeze([
   Object.freeze({
     name: "standard",
     level: 2,
-    model: "gpt-6.2-sol",
+    model: "gpt-6.1-sol",
     effort: "medium",
     useFor: "Normal feature and backend work with familiar patterns and moderate repository discovery.",
     examples: ["add a CRUD endpoint", "implement pagination", "extend an existing service"]
@@ -18,7 +18,7 @@ export const MODEL_TIERS = Object.freeze([
   Object.freeze({
     name: "hard",
     level: 3,
-    model: "gpt-6.2-sol",
+    model: "gpt-6.1-sol",
     effort: "high",
     useFor: "Cross-cutting implementation where architecture, correctness, and verification all matter.",
     examples: ["design a transactional workflow", "refactor a subsystem", "repair a concurrency bug"]
@@ -26,7 +26,7 @@ export const MODEL_TIERS = Object.freeze([
   Object.freeze({
     name: "expert",
     level: 4,
-    model: "gpt-6.2-astra",
+    model: "gpt-6-astra",
     effort: "medium",
     useFor: "Long-horizon technical work with ambiguous root causes or several interacting constraints.",
     examples: ["migrate a persistence layer", "redesign a distributed job runner", "optimize a critical algorithm"]
@@ -34,7 +34,7 @@ export const MODEL_TIERS = Object.freeze([
   Object.freeze({
     name: "maximum",
     level: 5,
-    model: "gpt-6.2-astra",
+    model: "gpt-6-astra",
     effort: "high",
     useFor: "Rare quality-first work where a marginal reliability gain justifies the highest latency and usage.",
     examples: ["plan a zero-downtime high-risk migration", "resolve a novel consistency failure", "audit a safety-critical protocol"]
@@ -98,6 +98,7 @@ export function renderModelTierGuide() {
     "- Escalate for interacting unknowns, irreversible data changes, concurrency, security, or costly failure—not merely for a large diff.",
     "- De-escalate when the task is mechanical, acceptance criteria are crisp, and targeted tests give fast feedback.",
     "- Use maximum selectively and compare it with expert on representative work.",
+    "- No GPT 6.2 models: they over-engineer and their reviews raise obscure issues that would never happen in production (owner, 2026-12-08). Tiers use 6.1 or lower; there is no gpt-6.1-astra, so Astra tiers use gpt-6-astra.",
     "- Astra runs at high effort at most: above high it added about 40% cost and no capability (owner, 2026-09-30).",
     "- Model availability depends on the account and on the Codex CLI version (an old CLI hides newer models); pass --model directly when your Codex configuration requires another model.",
     "",

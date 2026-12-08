@@ -1,6 +1,6 @@
 {
   "name": "codex",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Use Claude for orchestration and Codex for review and difficult GPT-5.6 engineering work.",
   "author": {
     "name": "Acterion"
