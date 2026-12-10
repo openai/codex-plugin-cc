@@ -261,7 +261,12 @@ function matchJobAcrossWorkspaces(reference, predicate = () => true, options = {
 }
 
 function pathKey(value) {
-  const resolved = path.resolve(value);
+  let resolved = path.resolve(value);
+  try {
+    resolved = fs.realpathSync.native(resolved);
+  } catch {
+    // Keep lexical lookup available when a workspace no longer exists.
+  }
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 

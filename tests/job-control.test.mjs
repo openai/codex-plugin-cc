@@ -8,7 +8,7 @@ import {
   readStoredJob,
   resolveResultJob
 } from "../plugins/codex/scripts/lib/job-control.mjs";
-import { resolveStateFile, saveState, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
+import { resolveStateDir, resolveStateFile, saveState, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 import { initGitRepo, makeTempDir } from "./helpers.mjs";
 import { SESSION_ID_ENV } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 
@@ -82,6 +82,33 @@ function saveCompletedJob(workspaceRoot, job) {
     result: { rawOutput: `result for ${job.id}` }
   });
 }
+
+test("prefix lookups deduplicate a non-Git workspace reached through a symlink", () => {
+  const previousPluginData = process.env.CLAUDE_PLUGIN_DATA;
+  const root = makeTempDir();
+  const realParent = path.join(root, "real");
+  const linkedParent = path.join(root, "link");
+  const workspace = path.join(realParent, "project");
+  const alias = path.join(linkedParent, "project");
+  process.env.CLAUDE_PLUGIN_DATA = makeTempDir();
+
+  try {
+    fs.mkdirSync(workspace, { recursive: true });
+    fs.symlinkSync(realParent, linkedParent, process.platform === "win32" ? "junction" : "dir");
+    assert.equal(resolveStateDir(alias), resolveStateDir(workspace));
+    const job = completedJob("task-symlink-prefix-1234", workspace);
+    saveCompletedJob(workspace, job);
+
+    const status = buildSingleJobSnapshot(alias, "task-symlink-prefix");
+    assert.equal(status.job.id, job.id);
+    const result = resolveResultJob(alias, "task-symlink-prefix");
+    assert.equal(result.job.id, job.id);
+    assert.equal(readStoredJob(result.workspaceRoot, result.job.id).result.rawOutput, `result for ${job.id}`);
+  } finally {
+    if (previousPluginData == null) delete process.env.CLAUDE_PLUGIN_DATA;
+    else process.env.CLAUDE_PLUGIN_DATA = previousPluginData;
+  }
+});
 
 test("explicit status and result lookups find a job after cwd moves to another repository", () => {
   const previousPluginData = process.env.CLAUDE_PLUGIN_DATA;
