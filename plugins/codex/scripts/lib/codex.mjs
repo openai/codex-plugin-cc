@@ -658,24 +658,76 @@ function sourceContentSha256(sourcePath) {
   return crypto.createHash("sha256").update(fs.readFileSync(sourcePath)).digest("hex");
 }
 
-function importedThreadIdForSource(sourcePath) {
-  const ledgerPath = path.join(resolveCodexHome(), "external_agent_session_imports.json");
-  if (!fs.existsSync(ledgerPath)) {
+function normalizeSessionImportPath(value) {
+  if (typeof value !== "string" || !value) {
     return null;
   }
+  const normalized = path.normalize(value);
+  if (process.platform !== "win32") {
+    return normalized;
+  }
+
+  // Rust canonicalizes Windows paths using extended-length drive or UNC prefixes.
+  const unc = "\\\\?\\UNC\\";
+  if (normalized.toUpperCase().startsWith(unc)) {
+    return ("\\\\" + normalized.slice(unc.length)).toLowerCase();
+  }
+  const verbatim = "\\\\?\\";
+  return (normalized.startsWith(verbatim) ? normalized.slice(verbatim.length) : normalized).toLowerCase();
+}
+
+function isCodexSessionId(value) {
+  return typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+}
+
+function importedSessionRecords(canonicalSource) {
+  const ledgerPath = path.join(resolveCodexHome(), "external_agent_session_imports.json");
+  if (!fs.existsSync(ledgerPath)) {
+    return [];
+  }
   const ledger = readJsonFile(ledgerPath);
-  const canonicalSource = fs.realpathSync(sourcePath);
-  const contentSha256 = sourceContentSha256(canonicalSource);
   const records = Array.isArray(ledger?.records) ? ledger.records : [];
-  const match = records
-    .filter(
-      (record) =>
-        record?.source_path === canonicalSource &&
-        record?.content_sha256 === contentSha256 &&
-        typeof record?.imported_thread_id === "string"
-    )
-    .at(-1);
-  return match?.imported_thread_id ?? null;
+  return records.filter(
+    (record) =>
+      normalizeSessionImportPath(record?.source_path) === canonicalSource &&
+      isCodexSessionId(record?.imported_thread_id)
+  );
+}
+
+function resolveSessionImport(completion, canonicalSource, previousRecords, originalHash) {
+  if (Array.isArray(completion?.itemTypeResults)) {
+    const sessions = completion.itemTypeResults.filter((item) => item.itemType === "SESSIONS");
+    const failures = sessions.flatMap((item) => item.failures ?? []);
+    if (failures.length) {
+      throw new Error("Claude session import failed: " + failures.map((failure) => failure.message).join("\n"));
+    }
+
+    const successes = sessions.flatMap((item) => item.successes ?? []);
+    const imported = successes.find(
+      (success) => normalizeSessionImportPath(success.source) === canonicalSource && isCodexSessionId(success.target)
+    );
+    if (imported) {
+      return { threadId: imported.target, alreadyImported: false };
+    }
+
+    // A repeated source is skipped by Codex and reported without item results.
+    const existing = previousRecords.at(-1);
+    return successes.length === 0 && existing
+      ? { threadId: existing.imported_thread_id, alreadyImported: true }
+      : null;
+  }
+
+  // Older servers do not report per-item results. Detect a new record without
+  // hashing the live transcript again, or reuse an exact prior import.
+  const records = importedSessionRecords(canonicalSource);
+  const previousIds = new Set(previousRecords.map((record) => record.imported_thread_id));
+  const newIds = [...new Set(records.map((record) => record.imported_thread_id))]
+    .filter((threadId) => !previousIds.has(threadId));
+  if (newIds.length) {
+    return newIds.length === 1 ? { threadId: newIds[0], alreadyImported: false } : null;
+  }
+  const existing = records.filter((record) => record.content_sha256 === originalHash).at(-1);
+  return existing ? { threadId: existing.imported_thread_id, alreadyImported: true } : null;
 }
 
 function externalAgentSessionMigration(sourcePath, cwd) {
@@ -711,7 +763,7 @@ async function requestExternalAgentSessionImport(client, params) {
 
   client.setNotificationHandler((message) => {
     if (message.method === EXTERNAL_AGENT_IMPORT_COMPLETED) {
-      resolveCompleted();
+      resolveCompleted(message.params ?? null);
       return;
     }
     previousHandler?.(message);
@@ -722,7 +774,7 @@ async function requestExternalAgentSessionImport(client, params) {
 
   try {
     await client.request("externalAgentConfig/import", params);
-    await completed;
+    return await completed;
   } finally {
     clearTimeout(timeout);
     client.setNotificationHandler(previousHandler ?? null);
@@ -1065,9 +1117,13 @@ export async function importExternalAgentSession(cwd, options = {}) {
   }
 
   return withDirectAppServer(cwd, async (client) => {
+    const canonicalSource = normalizeSessionImportPath(fs.realpathSync(options.sourcePath));
+    const previousRecords = importedSessionRecords(canonicalSource);
+    const originalHash = sourceContentSha256(options.sourcePath);
+    let completion;
     emitProgress(options.onProgress, "Importing Claude session into Codex.", "transferring");
     try {
-      await requestExternalAgentSessionImport(client, externalAgentSessionMigration(options.sourcePath, cwd));
+      completion = await requestExternalAgentSessionImport(client, externalAgentSessionMigration(options.sourcePath, cwd));
     } catch (error) {
       if (error?.rpcCode === -32601) {
         throw new Error(
@@ -1077,18 +1133,21 @@ export async function importExternalAgentSession(cwd, options = {}) {
       }
       throw error;
     }
-    const threadId = importedThreadIdForSource(options.sourcePath);
-    if (!threadId) {
+    const result = resolveSessionImport(completion, canonicalSource, previousRecords, originalHash);
+    if (!result) {
       const stderr = cleanCodexStderr(client.stderr);
       throw new Error(
         `Codex reported that the Claude import completed, but did not record an imported thread.${stderr ? `\n${stderr}` : " Check the Codex app-server logs for the underlying import error."}`
       );
     }
-    emitProgress(options.onProgress, `Claude session imported (${threadId}).`, "completed", { threadId });
-    return {
-      threadId,
-      stderr: cleanCodexStderr(client.stderr)
-    };
+    if (result.alreadyImported) {
+      // Confirm the previous import still exists before advertising its resume command.
+      await client.request("thread/read", { threadId: result.threadId, includeTurns: false });
+    }
+    emitProgress(options.onProgress, "Claude session available in Codex (" + result.threadId + ").", "completed", {
+      threadId: result.threadId
+    });
+    return { ...result, stderr: cleanCodexStderr(client.stderr) };
   });
 }
 

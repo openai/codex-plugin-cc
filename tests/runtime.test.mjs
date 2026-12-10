@@ -47,7 +47,11 @@ test("setup reports ready when fake codex is installed and authenticated", () =>
 test("setup is ready without npm when Codex is already installed and authenticated", () => {
   const binDir = makeTempDir();
   installFakeCodex(binDir);
-  fs.symlinkSync(process.execPath, path.join(binDir, "node"));
+  if (process.platform === "win32") {
+    fs.writeFileSync(path.join(binDir, "node.cmd"), `@echo off\r\n"${process.execPath}" %*\r\n`);
+  } else {
+    fs.symlinkSync(process.execPath, path.join(binDir, "node"));
+  }
 
   const result = run("node", [SCRIPT, "setup", "--json"], {
     cwd: ROOT,
@@ -215,21 +219,24 @@ test("transfer delegates the current Claude session directly to native import", 
     ].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
     "utf8"
   );
-  const result = run("node", [SCRIPT, "transfer", "--json"], {
+  const transferOptions = {
     cwd: repo,
     env: {
       ...buildEnv(binDir),
       HOME: home,
+      USERPROFILE: home,
       CODEX_HOME: path.join(home, ".codex"),
       CODEX_COMPANION_TRANSCRIPT_PATH: sourcePath
     }
-  });
+  };
+  const result = run("node", [SCRIPT, "transfer", "--json"], transferOptions);
 
   assert.equal(result.status, 0, result.stderr);
   const payload = JSON.parse(result.stdout);
   const canonicalSourcePath = fs.realpathSync(sourcePath);
-  assert.equal(payload.threadId, "thr_1");
-  assert.equal(payload.resumeCommand, "codex resume thr_1");
+  assert.match(payload.threadId, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
+  assert.equal(payload.resumeCommand, "codex resume " + payload.threadId);
+  assert.equal(payload.alreadyImported, false);
   assert.equal(payload.sourcePath, canonicalSourcePath);
   assert.equal(payload.sessionId, sessionId);
 
@@ -238,10 +245,20 @@ test("transfer delegates the current Claude session directly to native import", 
   assert.equal(fakeState.threads[0].ephemeral, false);
   assert.equal(fakeState.threads[0].name, "Native transfer");
   assert.equal(fakeState.lastExternalAgentImport.sourcePath, canonicalSourcePath);
+  assert.equal(fakeState.lastExternalAgentImport.threadId, payload.threadId);
   assert.deepEqual(
     fakeState.threads[0].visibleMessages.map((message) => message.text),
     ["Initial request", "Initial answer", "/codex:transfer"]
   );
+
+  fs.appendFileSync(sourcePath, JSON.stringify({ type: "user", message: { content: "A later message" } }) + "\n");
+  const repeated = run("node", [SCRIPT, "transfer"], transferOptions);
+  assert.equal(repeated.status, 0, repeated.stderr);
+  assert.ok(repeated.stdout.includes("This Claude session was already imported."));
+  assert.ok(repeated.stdout.includes("Codex session ID: " + payload.threadId));
+  assert.ok(repeated.stdout.includes("Resume in Codex: " + payload.resumeCommand));
+  const saved = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.equal(saved.threads.length, 1);
 });
 
 test("transfer reports an actionable upgrade error when native import is unsupported", () => {
@@ -265,6 +282,7 @@ test("transfer reports an actionable upgrade error when native import is unsuppo
     env: {
       ...buildEnv(binDir),
       HOME: home,
+      USERPROFILE: home,
       CODEX_HOME: path.join(home, ".codex")
     }
   });
@@ -295,6 +313,7 @@ test("transfer fails visibly when native import completes without a ledger recor
     env: {
       ...buildEnv(binDir),
       HOME: home,
+      USERPROFILE: home,
       CODEX_HOME: path.join(home, ".codex")
     }
   });
@@ -320,7 +339,7 @@ test("transfer rejects sources outside the Claude projects directory", () => {
 
   const result = run("node", [SCRIPT, "transfer", "--source", sourcePath], {
     cwd: repo,
-    env: { ...buildEnv(binDir), HOME: home }
+    env: { ...buildEnv(binDir), HOME: home, USERPROFILE: home }
   });
 
   assert.notEqual(result.status, 0);

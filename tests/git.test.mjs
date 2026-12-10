@@ -132,13 +132,24 @@ test("collectReviewContext skips untracked directories in working tree review", 
   assert.match(context.content, /### \.claude\/worktrees\/agent-test\/\n\(skipped: directory\)/);
 });
 
-test("collectReviewContext skips broken untracked symlinks instead of crashing", () => {
+test("collectReviewContext skips unreadable untracked paths instead of crashing", (t) => {
   const cwd = makeTempDir();
   initGitRepo(cwd);
   fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
   run("git", ["add", "app.js"], { cwd });
   run("git", ["commit", "-m", "init"], { cwd });
-  fs.symlinkSync("missing-target", path.join(cwd, "broken-link"));
+  const brokenLink = path.join(cwd, "broken-link");
+  if (process.platform === "win32") {
+    // Git ignores dangling Windows junctions. Model a path that becomes
+    // unreadable after Git lists it, without requiring symlink privileges.
+    fs.writeFileSync(brokenLink, "");
+    const statSync = fs.statSync;
+    t.mock.method(fs, "statSync", (file, ...options) =>
+      statSync(file === brokenLink ? path.join(cwd, "missing-target") : file, ...options)
+    );
+  } else {
+    fs.symlinkSync("missing-target", brokenLink);
+  }
 
   const target = resolveReviewTarget(cwd, {});
   const context = collectReviewContext(cwd, target);

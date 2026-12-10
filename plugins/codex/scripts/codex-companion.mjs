@@ -615,7 +615,9 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId
 
 function renderTransferResult(payload) {
   const lines = [
-    "Transferred the Claude session into a Codex thread with visible turn history.",
+    payload.alreadyImported
+      ? "This Claude session was already imported. Resume the existing Codex thread."
+      : "Transferred the Claude session into a Codex thread with visible turn history.",
     `Codex session ID: ${payload.threadId}`,
     `Resume in Codex: ${payload.resumeCommand}`
   ];
@@ -629,6 +631,7 @@ async function executeTransfer(cwd, options = {}) {
   const result = await importExternalAgentSession(cwd, { sourcePath });
   const payload = {
     threadId: result.threadId,
+    alreadyImported: result.alreadyImported,
     resumeCommand: `codex resume ${result.threadId}`,
     sourcePath,
     sessionId: path.basename(sourcePath, ".jsonl")
