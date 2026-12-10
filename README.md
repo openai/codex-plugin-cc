@@ -53,11 +53,7 @@ If you prefer to install Codex yourself, use:
 npm install -g @openai/codex
 ```
 
-If Codex is installed but not logged in yet, run:
-
-```bash
-!codex login
-```
+If Codex is installed but authentication is missing, use the login command printed by `/codex:setup`.
 
 After install, you should see:
 
@@ -161,6 +157,7 @@ Ask Codex to redesign the database connection to be more resilient.
 - if you do not pass `--model` or `--effort`, Codex chooses its own defaults.
 - if you say `spark`, the plugin maps that to `gpt-5.3-codex-spark`
 - follow-up rescue requests can continue the latest Codex task in the repo
+- new rescue tasks, including stop-gate runs, save their sessions under `~/.codex/claude-code` by default. They stay out of the desktop app's Activity view.
 
 ### `/codex:transfer`
 
@@ -194,10 +191,14 @@ Use it to:
 - see the latest completed job
 - confirm whether a task is still running
 
+`/codex:status` verifies every active job against the machine before reporting it. A job whose worker process exited, crashed, or was killed (for example because the Claude session ended, the process tree was force-killed, or the machine restarted) is reported as `failed` with the reason instead of staying "running" forever. Active jobs also show a `Last Activity` age; a run that has been quiet for longer than the stall threshold (10 minutes by default, configurable with `CODEX_COMPANION_STALL_AFTER_MS`) is flagged as "possibly stalled" so you can decide whether to keep waiting or `/codex:cancel` it.
+
+`/codex:status <job-id> --wait` blocks until the job finishes or `--timeout-ms` elapses, and ends early if the job dies.
+
 ### `/codex:result`
 
 Shows the final stored Codex output for a finished job.
-When available, it also includes the Codex session ID so you can reopen that run directly in Codex with `codex resume <session-id>`.
+When available, it also includes the Codex session ID and a command to reopen the run in the Codex terminal.
 
 Examples:
 
@@ -264,6 +265,17 @@ Then check in with:
 /codex:result
 ```
 
+## How Jobs Run
+
+Every review and task runs in a detached worker process that the plugin starts on your machine. The command Claude invokes (`review`, `adversarial-review`, or `task`) only *follows* that worker: it mirrors progress, waits for the result, and prints it. This means the lifetime of Claude Code's `Bash` call never decides whether a Codex result gets recorded:
+
+- if the `Bash` call is killed or times out, the worker keeps going (on macOS and Linux; on Windows a forced process-tree kill can take the worker with it, in which case `/codex:status` reports the job as failed rather than leaving it "running") and `/codex:status` / `/codex:result` show the outcome once it finishes
+- a foreground command waits for up to `--wait-timeout-ms` (default 9.5 minutes, also settable with `CODEX_COMPANION_WAIT_TIMEOUT_MS`; `0` waits forever). When that budget runs out it prints a "still running" notice with the job id and the follow-up commands instead of being killed mid-wait
+- if the Codex app-server dies mid-run, the job is marked `failed` with the reason, and the shared runtime shuts down so the next command starts a fresh one instead of hanging
+- if a worker is killed outright, the next `/codex:status` notices that its process is gone and marks the job `failed`; a turn still running inside the shared runtime is interrupted so Codex does not keep working for nobody
+
+Job state is stored per workspace and written atomically under a cross-process lock, so concurrent jobs, `/codex:cancel`, and the stop hook do not corrupt the state file or silently drop each other's updates.
+
 ## Codex Integration
 
 The Codex plugin wraps the [Codex app server](https://developers.openai.com/codex/app-server). It uses the global `codex` binary installed in your environment and [applies the same configuration](https://developers.openai.com/codex/config-basic).
@@ -287,17 +299,13 @@ Check out the Codex docs for more [configuration options](https://developers.ope
 
 ### Moving The Work Over To Codex
 
-Delegated tasks and any [stop gate](#what-does-the-review-gate-do) run can also be directly resumed inside Codex by running `codex resume` either with the specific session ID you received from running `/codex:result` or `/codex:status` or by selecting it from the list.
-
-This way you can review the Codex work or continue the work there.
+Use the resume command printed by `/codex:result` or `/codex:status <job-id>` to open a delegated task in the Codex terminal. The command points at the same session store the task used. Earlier tasks stay in the Codex home where they were created. Use `/codex:transfer` when you want the current Claude Code conversation to open in the desktop app.
 
 ## FAQ
 
 ### Do I need a separate Codex account for this plugin?
 
-If you are already signed into Codex on this machine, that account should work immediately here too. This plugin uses your local Codex CLI authentication.
-
-If you only use Claude Code today and have not used Codex yet, you will also need to sign in to Codex with either a ChatGPT account or an API key. [Codex is available with your ChatGPT subscription](https://developers.openai.com/codex/pricing/), and [`codex login`](https://developers.openai.com/codex/cli/reference/#codex-login) supports both ChatGPT and API key sign-in. Run `/codex:setup` to check whether Codex is ready, and use `!codex login` if it is not.
+Delegated tasks can reuse file-based Codex sign-in on CLI 0.167 and newer when the filesystem supports symbolic links. If `/codex:setup` reports that sign-in is needed, use the command it prints for the task runtime. You can sign in with your existing ChatGPT account or use an API key.
 
 ### Does the plugin use a separate Codex runtime?
 
@@ -306,7 +314,7 @@ No. This plugin delegates through your local [Codex CLI](https://developers.open
 That means:
 
 - it uses the same Codex install you would use directly
-- it uses the same local authentication state
+- it can reuse your local authentication as described above
 - it uses the same repository checkout and machine-local environment
 
 ### Will it use the same Codex config I already have?

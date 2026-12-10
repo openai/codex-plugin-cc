@@ -12,6 +12,7 @@ const fs = require("node:fs");
 const crypto = require("node:crypto");
 const path = require("node:path");
 const readline = require("node:readline");
+const CODEX_HOME = process.env.CODEX_HOME || null;
 
 	const STATE_PATH = ${JSON.stringify(statePath)};
 	const BEHAVIOR = ${JSON.stringify(behavior)};
@@ -119,6 +120,7 @@ function send(message) {
 function nextThread(state, cwd, ephemeral) {
   const thread = {
     id: "thr_" + state.nextThreadId++,
+    codexHome: CODEX_HOME,
     cwd: cwd || process.cwd(),
     name: null,
     preview: "",
@@ -132,7 +134,7 @@ function nextThread(state, cwd, ephemeral) {
 }
 
 function ensureThread(state, threadId) {
-  const thread = state.threads.find((candidate) => candidate.id === threadId);
+  const thread = state.threads.find((candidate) => candidate.id === threadId && candidate.codexHome === CODEX_HOME);
   if (!thread) {
     throw new Error("unknown thread " + threadId);
   }
@@ -249,7 +251,7 @@ function taskPayload(prompt, resume) {
 
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
-  console.log("codex-cli test");
+  console.log("codex-cli 0.172.0 (test)");
   process.exit(0);
 }
 if (args[0] === "app-server" && args[1] === "--help") {
@@ -272,6 +274,7 @@ if (args[0] !== "app-server") {
 }
 const bootState = loadState();
 bootState.appServerStarts = (bootState.appServerStarts || 0) + 1;
+bootState.lastAppServerEnv = { codexHome: CODEX_HOME, sqliteHome: process.env.CODEX_SQLITE_HOME || null, args };
 saveState(bootState);
 
 const rl = readline.createInterface({ input: process.stdin });
@@ -328,7 +331,7 @@ rl.on("line", (line) => {
       }
 
       case "thread/list": {
-        let threads = state.threads.slice();
+        let threads = state.threads.filter((thread) => thread.codexHome === CODEX_HOME);
         if (message.params.cwd) {
           threads = threads.filter((thread) => thread.cwd === message.params.cwd);
         }
@@ -585,6 +588,13 @@ rl.on("line", (line) => {
           }
         ];
 
+	        if (BEHAVIOR === "crash-mid-turn") {
+	          // Simulate the codex app-server dying while a turn is in flight.
+	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          setTimeout(() => process.exit(1), 200);
+	          break;
+	        }
+
 	        if (BEHAVIOR === "interruptible-slow-task") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          const timer = setTimeout(() => {
@@ -653,6 +663,7 @@ export function buildEnv(binDir) {
   const sep = process.platform === "win32" ? ";" : ":";
   return {
     ...process.env,
+    CODEX_HOME: path.join(binDir, "codex-home"),
     PATH: `${binDir}${sep}${process.env.PATH}`
   };
 }

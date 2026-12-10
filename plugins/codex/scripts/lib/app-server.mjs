@@ -14,6 +14,7 @@ import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
+import { prepareTaskCodexHome, taskSqliteConfig } from "./codex-home.mjs";
 import { terminateProcessTree } from "./process.mjs";
 
 const PLUGIN_MANIFEST_URL = new URL("../../.claude-plugin/plugin.json", import.meta.url);
@@ -21,6 +22,8 @@ const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"))
 
 export const BROKER_ENDPOINT_ENV = "CODEX_COMPANION_APP_SERVER_ENDPOINT";
 export const BROKER_BUSY_RPC_CODE = -32001;
+export const BROKER_APP_SERVER_EXITED_METHOD = "broker/appServerExited";
+export const BROKER_RELEASE_METHOD = "broker/release";
 
 /** @type {ClientInfo} */
 const DEFAULT_CLIENT_INFO = {
@@ -93,7 +96,12 @@ class AppServerClientBase {
 
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, method });
-      this.sendMessage({ id, method, params });
+      try {
+        this.sendMessage({ id, method, params });
+      } catch (error) {
+        this.pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -130,6 +138,14 @@ class AppServerClientBase {
 
     if (message.id !== undefined && message.method) {
       this.handleServerRequest(message);
+      return;
+    }
+
+    if (message.method === BROKER_APP_SERVER_EXITED_METHOD) {
+      // The shared broker lost its codex app-server and is about to close this
+      // connection. Remember why so pending turns fail with a useful message.
+      const detail = message.params?.message ?? "The shared codex app-server exited.";
+      this.exitError = createProtocolError(detail, message.params);
       return;
     }
 
@@ -187,9 +203,20 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
   }
 
   async initialize() {
-    this.proc = spawn("codex", ["app-server"], {
+    const { codexHome } = this.options;
+    const baseEnv = this.options.env ?? process.env;
+    const args = ["app-server"];
+    let env = baseEnv;
+    if (codexHome) {
+      prepareTaskCodexHome(codexHome, this.cwd, baseEnv);
+      env = { ...baseEnv, CODEX_HOME: codexHome, CODEX_SQLITE_HOME: codexHome };
+      // A shared config.toml can also specify a SQLite home, so override it at the CLI layer.
+      const sqliteConfig = taskSqliteConfig(codexHome);
+      args.push("-c", process.platform === "win32" ? JSON.stringify(sqliteConfig) : sqliteConfig);
+    }
+    this.proc = spawn("codex", args, {
       cwd: this.cwd,
-      env: this.options.env ?? process.env,
+      env,
       stdio: ["pipe", "pipe", "pipe"],
       shell: process.platform === "win32" ? (process.env.SHELL || true) : false,
       windowsHide: true
@@ -201,6 +228,10 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     this.proc.stderr.on("data", (chunk) => {
       this.stderr += chunk;
     });
+
+    // Writing to a process that already exited raises EPIPE asynchronously;
+    // without a listener that would crash the whole companion process.
+    this.proc.stdin.on("error", () => {});
 
     this.proc.on("error", (error) => {
       this.handleExit(error);
@@ -271,6 +302,9 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     if (!stdin) {
       throw new Error("codex app-server stdin is not available.");
     }
+    if (this.exitResolved || stdin.destroyed || stdin.writableEnded) {
+      throw this.exitError ?? createProtocolError("codex app-server is no longer running.");
+    }
     stdin.write(line);
   }
 }
@@ -317,6 +351,15 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
 
     this.closed = true;
     if (this.socket) {
+      // Tell the broker this is a deliberate disconnect so it does not treat
+      // the stream owner as having crashed (and interrupt the turn).
+      if (!this.exitResolved && !this.socket.destroyed && !this.socket.writableEnded) {
+        try {
+          this.socket.write(`${JSON.stringify({ method: BROKER_RELEASE_METHOD, params: {} })}\n`);
+        } catch {
+          // Best effort only.
+        }
+      }
       this.socket.end();
     }
     await this.exitPromise;
@@ -328,6 +371,9 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
     if (!socket) {
       throw new Error("codex app-server broker connection is not connected.");
     }
+    if (this.exitResolved || socket.destroyed || socket.writableEnded) {
+      throw this.exitError ?? createProtocolError("codex app-server broker connection closed.");
+    }
     socket.write(line);
   }
 }
@@ -335,13 +381,16 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
 export class CodexAppServerClient {
   static async connect(cwd, options = {}) {
     let brokerEndpoint = null;
+    const { codexHome, env } = options;
     if (!options.disableBroker) {
-      brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
+      // An endpoint inherited from an older session may still target the desktop home.
+      const inheritedEndpoint = codexHome ? null : env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV];
+      brokerEndpoint = options.brokerEndpoint ?? inheritedEndpoint ?? null;
       if (!brokerEndpoint && options.reuseExistingBroker) {
-        brokerEndpoint = loadBrokerSession(cwd)?.endpoint ?? null;
+        brokerEndpoint = loadBrokerSession(cwd, codexHome)?.endpoint ?? null;
       }
       if (!brokerEndpoint && !options.reuseExistingBroker) {
-        const brokerSession = await ensureBrokerSession(cwd, { env: options.env });
+        const brokerSession = await ensureBrokerSession(cwd, { env, codexHome });
         brokerEndpoint = brokerSession?.endpoint ?? null;
       }
     }

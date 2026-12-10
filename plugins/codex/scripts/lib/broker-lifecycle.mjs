@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -56,9 +57,13 @@ export async function sendBrokerShutdown(endpoint) {
   });
 }
 
-export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile, env = process.env }) {
+export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile, env = process.env, codexHome = null }) {
+  const args = [scriptPath, "serve", "--endpoint", endpoint, "--cwd", cwd, "--pid-file", pidFile];
+  if (codexHome) {
+    args.push("--codex-home", codexHome);
+  }
   const logFd = fs.openSync(logFile, "a");
-  const child = spawn(process.execPath, [scriptPath, "serve", "--endpoint", endpoint, "--cwd", cwd, "--pid-file", pidFile], {
+  const child = spawn(process.execPath, args, {
     cwd,
     env,
     detached: true,
@@ -69,12 +74,13 @@ export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile
   return child;
 }
 
-function resolveBrokerStateFile(cwd) {
-  return path.join(resolveStateDir(cwd), BROKER_STATE_FILE);
+function resolveBrokerStateFile(cwd, codexHome) {
+  const homeHash = codexHome ? createHash("sha256").update(codexHome).digest("hex").slice(0, 16) : null;
+  return path.join(resolveStateDir(cwd), homeHash ? `broker-${homeHash}.json` : BROKER_STATE_FILE);
 }
 
-export function loadBrokerSession(cwd) {
-  const stateFile = resolveBrokerStateFile(cwd);
+export function loadBrokerSession(cwd, codexHome = null) {
+  const stateFile = resolveBrokerStateFile(cwd, codexHome);
   if (!fs.existsSync(stateFile)) {
     return null;
   }
@@ -86,14 +92,14 @@ export function loadBrokerSession(cwd) {
   }
 }
 
-export function saveBrokerSession(cwd, session) {
+export function saveBrokerSession(cwd, session, codexHome = null) {
   const stateDir = resolveStateDir(cwd);
   fs.mkdirSync(stateDir, { recursive: true });
-  fs.writeFileSync(resolveBrokerStateFile(cwd), `${JSON.stringify(session, null, 2)}\n`, "utf8");
+  fs.writeFileSync(resolveBrokerStateFile(cwd, codexHome), `${JSON.stringify(session, null, 2)}\n`, "utf8");
 }
 
-export function clearBrokerSession(cwd) {
-  const stateFile = resolveBrokerStateFile(cwd);
+export function clearBrokerSession(cwd, codexHome = null) {
+  const stateFile = resolveBrokerStateFile(cwd, codexHome);
   if (fs.existsSync(stateFile)) {
     fs.unlinkSync(stateFile);
   }
@@ -111,7 +117,8 @@ async function isBrokerEndpointReady(endpoint) {
 }
 
 export async function ensureBrokerSession(cwd, options = {}) {
-  const existing = loadBrokerSession(cwd);
+  const codexHome = options.codexHome ?? null;
+  const existing = loadBrokerSession(cwd, codexHome);
   if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
     return existing;
   }
@@ -125,7 +132,7 @@ export async function ensureBrokerSession(cwd, options = {}) {
       pid: existing.pid ?? null,
       killProcess: options.killProcess ?? null
     });
-    clearBrokerSession(cwd);
+    clearBrokerSession(cwd, codexHome);
   }
 
   const sessionDir = createBrokerSessionDir();
@@ -143,7 +150,8 @@ export async function ensureBrokerSession(cwd, options = {}) {
     endpoint,
     pidFile,
     logFile,
-    env: options.env ?? process.env
+    env: options.env ?? process.env,
+    codexHome
   });
 
   const ready = await waitForBrokerEndpoint(endpoint, options.timeoutMs ?? 2000);
@@ -166,7 +174,7 @@ export async function ensureBrokerSession(cwd, options = {}) {
     sessionDir,
     pid: child.pid ?? null
   };
-  saveBrokerSession(cwd, session);
+  saveBrokerSession(cwd, session, codexHome);
   return session;
 }
 

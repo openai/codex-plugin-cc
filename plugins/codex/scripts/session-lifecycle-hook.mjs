@@ -13,6 +13,7 @@ import {
   sendBrokerShutdown,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
+import { resolveTaskCodexHome } from "./lib/codex-home.mjs";
 import { loadState, resolveStateFile, saveState } from "./lib/state.mjs";
 import { TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
@@ -80,11 +81,10 @@ function handleSessionStart(input) {
   appendEnvVar(PLUGIN_DATA_ENV, process.env[PLUGIN_DATA_ENV]);
 }
 
-async function handleSessionEnd(input) {
-  const cwd = input.cwd || process.cwd();
+async function stopBroker(cwd, codexHome = null) {
   const brokerSession =
-    loadBrokerSession(cwd) ??
-    (process.env[BROKER_ENDPOINT_ENV]
+    loadBrokerSession(cwd, codexHome) ??
+    (!codexHome && process.env[BROKER_ENDPOINT_ENV]
       ? {
           endpoint: process.env[BROKER_ENDPOINT_ENV],
           pidFile: process.env[PID_FILE_ENV] ?? null,
@@ -101,7 +101,6 @@ async function handleSessionEnd(input) {
     await sendBrokerShutdown(brokerEndpoint);
   }
 
-  cleanupSessionJobs(cwd, input.session_id || process.env[SESSION_ID_ENV]);
   teardownBrokerSession({
     endpoint: brokerEndpoint,
     pidFile,
@@ -110,7 +109,21 @@ async function handleSessionEnd(input) {
     pid,
     killProcess: terminateProcessTree
   });
-  clearBrokerSession(cwd);
+  clearBrokerSession(cwd, codexHome);
+}
+
+async function handleSessionEnd(input) {
+  const cwd = input.cwd || process.cwd();
+  const sessionId = input.session_id || process.env[SESSION_ID_ENV];
+  const codexHome = resolveTaskCodexHome();
+  const hasOtherTaskJobs = loadState(resolveWorkspaceRoot(cwd)).jobs.some((job) =>
+    job.codexHome === codexHome && job.sessionId !== sessionId && ["queued", "running"].includes(job.status)
+  );
+  await stopBroker(cwd);
+  if (!hasOtherTaskJobs) {
+    await stopBroker(cwd, codexHome);
+  }
+  cleanupSessionJobs(cwd, sessionId);
 }
 
 async function main() {
