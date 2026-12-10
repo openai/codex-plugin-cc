@@ -14,6 +14,7 @@ import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
+import { prepareTaskCodexHome, taskSqliteConfig } from "./codex-home.mjs";
 import { terminateProcessTree } from "./process.mjs";
 
 const PLUGIN_MANIFEST_URL = new URL("../../.claude-plugin/plugin.json", import.meta.url);
@@ -202,9 +203,20 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
   }
 
   async initialize() {
-    this.proc = spawn("codex", ["app-server"], {
+    const { codexHome } = this.options;
+    const baseEnv = this.options.env ?? process.env;
+    const args = ["app-server"];
+    let env = baseEnv;
+    if (codexHome) {
+      prepareTaskCodexHome(codexHome, this.cwd, baseEnv);
+      env = { ...baseEnv, CODEX_HOME: codexHome, CODEX_SQLITE_HOME: codexHome };
+      // A shared config.toml can also specify a SQLite home, so override it at the CLI layer.
+      const sqliteConfig = taskSqliteConfig(codexHome);
+      args.push("-c", process.platform === "win32" ? JSON.stringify(sqliteConfig) : sqliteConfig);
+    }
+    this.proc = spawn("codex", args, {
       cwd: this.cwd,
-      env: this.options.env ?? process.env,
+      env,
       stdio: ["pipe", "pipe", "pipe"],
       shell: process.platform === "win32" ? (process.env.SHELL || true) : false,
       windowsHide: true
@@ -369,13 +381,16 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
 export class CodexAppServerClient {
   static async connect(cwd, options = {}) {
     let brokerEndpoint = null;
+    const { codexHome, env } = options;
     if (!options.disableBroker) {
-      brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
+      // An endpoint inherited from an older session may still target the desktop home.
+      const inheritedEndpoint = codexHome ? null : env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV];
+      brokerEndpoint = options.brokerEndpoint ?? inheritedEndpoint ?? null;
       if (!brokerEndpoint && options.reuseExistingBroker) {
-        brokerEndpoint = loadBrokerSession(cwd)?.endpoint ?? null;
+        brokerEndpoint = loadBrokerSession(cwd, codexHome)?.endpoint ?? null;
       }
       if (!brokerEndpoint && !options.reuseExistingBroker) {
-        const brokerSession = await ensureBrokerSession(cwd, { env: options.env });
+        const brokerSession = await ensureBrokerSession(cwd, { env, codexHome });
         brokerEndpoint = brokerSession?.endpoint ?? null;
       }
     }

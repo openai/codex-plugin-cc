@@ -53,11 +53,7 @@ If you prefer to install Codex yourself, use:
 npm install -g @openai/codex
 ```
 
-If Codex is installed but not logged in yet, run:
-
-```bash
-!codex login
-```
+If Codex is installed but authentication is missing, use the login command printed by `/codex:setup`.
 
 After install, you should see:
 
@@ -161,6 +157,7 @@ Ask Codex to redesign the database connection to be more resilient.
 - if you do not pass `--model` or `--effort`, Codex chooses its own defaults.
 - if you say `spark`, the plugin maps that to `gpt-5.3-codex-spark`
 - follow-up rescue requests can continue the latest Codex task in the repo
+- new rescue tasks, including stop-gate runs, save their sessions under `~/.codex/claude-code` by default. They stay out of the desktop app's Activity view.
 
 ### `/codex:transfer`
 
@@ -201,7 +198,7 @@ Use it to:
 ### `/codex:result`
 
 Shows the final stored Codex output for a finished job.
-When available, it also includes the Codex session ID so you can reopen that run directly in Codex with `codex resume <session-id>`.
+When available, it also includes the Codex session ID and a command to reopen the run in the Codex terminal.
 
 Examples:
 
@@ -302,17 +299,13 @@ Check out the Codex docs for more [configuration options](https://developers.ope
 
 ### Moving The Work Over To Codex
 
-Delegated tasks and any [stop gate](#what-does-the-review-gate-do) run can also be directly resumed inside Codex by running `codex resume` either with the specific session ID you received from running `/codex:result` or `/codex:status` or by selecting it from the list.
-
-This way you can review the Codex work or continue the work there.
+Use the resume command printed by `/codex:result` or `/codex:status <job-id>` to open a delegated task in the Codex terminal. The command points at the same session store the task used. Earlier tasks stay in the Codex home where they were created. Use `/codex:transfer` when you want the current Claude Code conversation to open in the desktop app.
 
 ## FAQ
 
 ### Do I need a separate Codex account for this plugin?
 
-If you are already signed into Codex on this machine, that account should work immediately here too. This plugin uses your local Codex CLI authentication.
-
-If you only use Claude Code today and have not used Codex yet, you will also need to sign in to Codex with either a ChatGPT account or an API key. [Codex is available with your ChatGPT subscription](https://developers.openai.com/codex/pricing/), and [`codex login`](https://developers.openai.com/codex/cli/reference/#codex-login) supports both ChatGPT and API key sign-in. Run `/codex:setup` to check whether Codex is ready, and use `!codex login` if it is not.
+Delegated tasks can reuse file-based Codex sign-in on CLI 0.167 and newer when the filesystem supports symbolic links. If `/codex:setup` reports that sign-in is needed, use the command it prints for the task runtime. You can sign in with your existing ChatGPT account or use an API key.
 
 ### Does the plugin use a separate Codex runtime?
 
@@ -321,7 +314,7 @@ No. This plugin delegates through your local [Codex CLI](https://developers.open
 That means:
 
 - it uses the same Codex install you would use directly
-- it uses the same local authentication state
+- it can reuse your local authentication as described above
 - it uses the same repository checkout and machine-local environment
 
 ### Will it use the same Codex config I already have?

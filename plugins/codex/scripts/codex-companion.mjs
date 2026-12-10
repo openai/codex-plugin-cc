@@ -22,6 +22,7 @@ import {
     runAppServerReview,
     runAppServerTurn
   } from "./lib/codex.mjs";
+import { codexCommandForHome, resolveTaskCodexHome } from "./lib/codex-home.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
@@ -210,8 +211,9 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     nextSteps.push("Install Codex with `npm install -g @openai/codex`.");
   }
   if (codexStatus.available && !authStatus.loggedIn && authStatus.requiresOpenaiAuth) {
-    nextSteps.push("Run `!codex login`.");
-    nextSteps.push("If browser login is blocked, retry with `!codex login --device-auth` or `!codex login --with-api-key`.");
+    const login = `!${codexCommandForHome(resolveTaskCodexHome())} login`;
+    nextSteps.push(`Run \`${login}\` to sign in for delegated tasks.`);
+    nextSteps.push(`If browser login is blocked, retry with \`${login} --device-auth\` or \`${login} --with-api-key\`.`);
   }
   if (!config.stopReviewGate) {
     nextSteps.push("Optional: run `/codex:setup --enable-review-gate` to require a fresh review before stop.");
@@ -371,14 +373,16 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
 
   const trackedTask = findLatestResumableTaskJob(visibleJobs);
   if (trackedTask) {
-    return { id: trackedTask.threadId };
+    return { id: trackedTask.threadId, codexHome: trackedTask.codexHome ?? null };
   }
 
   if (sessionId) {
     return null;
   }
 
-  return findLatestTaskThread(workspaceRoot);
+  const codexHome = resolveTaskCodexHome();
+  const isolatedThread = await findLatestTaskThread(workspaceRoot, codexHome);
+  return isolatedThread ? { id: isolatedThread.id, codexHome } : findLatestTaskThread(workspaceRoot);
 }
 
 async function executeReviewRun(request) {
@@ -493,22 +497,32 @@ async function executeTaskRun(request) {
     resumeLast: request.resumeLast
   });
 
-  let resumeThreadId = null;
+  let resumeThread = null;
   if (request.resumeLast) {
-    const latestThread = await resolveLatestTrackedTaskThread(workspaceRoot, {
+    resumeThread = await resolveLatestTrackedTaskThread(workspaceRoot, {
       excludeJobId: request.jobId
     });
-    if (!latestThread) {
+    if (!resumeThread) {
       throw new Error("No previous Codex task thread was found for this repository.");
     }
-    resumeThreadId = latestThread.id;
   }
 
+  const resumeThreadId = resumeThread?.id ?? null;
   if (!request.prompt && !resumeThreadId) {
     throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
   }
 
+  const codexHome = resumeThread ? resumeThread.codexHome ?? null : resolveTaskCodexHome();
+  if (codexHome) {
+    withStateLock(workspaceRoot, () => {
+      if (patchJobFile(workspaceRoot, request.jobId, { codexHome })) {
+        upsertJob(workspaceRoot, { id: request.jobId, codexHome });
+      }
+    });
+  }
+
   const result = await runAppServerTurn(workspaceRoot, {
+    codexHome,
     resumeThreadId,
     prompt: request.prompt,
     defaultPrompt: resumeThreadId ? DEFAULT_CONTINUE_PROMPT : "",
@@ -1196,7 +1210,7 @@ async function handleCancel(argv) {
     );
   }
 
-  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
+  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId, codexHome: existing.codexHome ?? job.codexHome });
   if (interrupt.attempted) {
     appendLogLine(
       job.logFile,

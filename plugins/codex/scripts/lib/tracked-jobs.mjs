@@ -268,6 +268,7 @@ export async function runTrackedJob(job, runner, options = {}) {
       ...runningRecord,
       ...(wasCancelled ? existing : {}),
       ...(existing.lastActivityAt ? { lastActivityAt: existing.lastActivityAt } : {}),
+      ...(existing.codexHome ? { codexHome: existing.codexHome } : {}),
       status: completionStatus,
       threadId: execution.threadId ?? null,
       turnId: execution.turnId ?? null,

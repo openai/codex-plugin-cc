@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { resolveTaskCodexHome, taskSqliteConfig } from "../plugins/codex/scripts/lib/codex-home.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -52,7 +53,7 @@ test("setup is ready without npm when Codex is already installed and authenticat
   const result = run("node", [SCRIPT, "setup", "--json"], {
     cwd: ROOT,
     env: {
-      ...process.env,
+      ...buildEnv(binDir),
       PATH: binDir
     }
   });
@@ -234,6 +235,7 @@ test("transfer delegates the current Claude session directly to native import", 
   assert.equal(payload.sessionId, sessionId);
 
   const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.equal(fakeState.threads[0].codexHome, path.join(home, ".codex"));
   assert.equal(fakeState.threads.length, 1);
   assert.equal(fakeState.threads[0].ephemeral, false);
   assert.equal(fakeState.threads[0].name, "Native transfer");
@@ -479,7 +481,7 @@ test("review logs reasoning summaries and review output to the job log", () => {
   assert.match(log, /Reviewed uncommitted changes\./);
 });
 
-test("task --resume-last resumes the latest persisted task thread", () => {
+test("tasks persist and resume in the isolated Codex home with the existing configuration", (t) => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   installFakeCodex(binDir);
@@ -488,19 +490,61 @@ test("task --resume-last resumes the latest persisted task thread", () => {
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const firstRun = run("node", [SCRIPT, "task", "initial task"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
+  const env = { ...buildEnv(binDir), CODEX_SQLITE_HOME: path.join(binDir, "desktop-index") };
+  const codexHome = resolveTaskCodexHome(env);
+  t.after(() => endSession(repo, env));
+  fs.mkdirSync(env.CODEX_HOME);
+  fs.writeFileSync(path.join(env.CODEX_HOME, "config.toml"), 'model = "gpt-5.4"\n');
+  fs.writeFileSync(path.join(env.CODEX_HOME, "auth.json"), '{}', { mode: 0o600 });
+  const firstRun = run("node", [SCRIPT, "task", "initial task"], { cwd: repo, env });
   assert.equal(firstRun.status, 0, firstRun.stderr);
 
-  const result = run("node", [SCRIPT, "task", "--resume-last", "follow up"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
+  const result = run("node", [SCRIPT, "task", "--resume-last", "follow up"], { cwd: repo, env });
 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "Resumed the prior run.\nFollow-up prompt accepted.\n");
+  const state = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.equal(state.threads.length, 1);
+  assert.equal(state.threads[0].codexHome, codexHome);
+  assert.equal(state.threads[0].ephemeral, false);
+  assert.deepEqual(state.lastAppServerEnv, {
+    codexHome,
+    sqliteHome: codexHome,
+    args: ["app-server", "-c", taskSqliteConfig(codexHome)]
+  });
+  assert.equal(fs.readFileSync(path.join(codexHome, "config.toml"), "utf8"), 'model = "gpt-5.4"\n');
+  if (process.platform !== "win32") {
+    assert.equal(fs.realpathSync(path.join(codexHome, "auth.json")), fs.realpathSync(path.join(env.CODEX_HOME, "auth.json")));
+  }
+});
+
+test("task --resume-last can continue a task already stored in the desktop home", (t) => {
+  const repo = prepareRepo();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const env = buildEnv(binDir);
+  t.after(() => endSession(repo, env));
+
+  const runtime = new URL("../plugins/codex/scripts/lib/codex.mjs", import.meta.url);
+  const legacy = run("node", ["--input-type=module", "-e", `
+    import { runAppServerTurn } from ${JSON.stringify(runtime.href)};
+    const result = await runAppServerTurn(process.cwd(), {
+      prompt: "initial legacy task",
+      persistThread: true,
+      threadName: "Codex Companion Task: legacy task"
+    });
+    process.exitCode = result.status;
+  `], { cwd: repo, env });
+  assert.equal(legacy.status, 0, legacy.stderr);
+
+  const resumed = run("node", [SCRIPT, "task", "--resume-last", "follow up"], { cwd: repo, env });
+  assert.equal(resumed.status, 0, resumed.stderr);
+  const result = run("node", [SCRIPT, "result"], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Resume in Codex: codex resume thr_1/);
+  const state = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.equal(state.threads.length, 1);
+  assert.equal(state.threads[0].codexHome, env.CODEX_HOME);
 });
 
 test("task-resume-candidate returns the latest rescue thread from the current session", () => {
@@ -1538,7 +1582,7 @@ test("result for a finished write-capable task returns the raw Codex final respo
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^Handled the requested task\.\nTask prompt accepted\.\n/);
   assert.match(result.stdout, /Codex session ID: thr_[a-z0-9]+/i);
-  assert.match(result.stdout, /Resume in Codex: codex resume thr_[a-z0-9]+/i);
+  assert.match(result.stdout, /Resume in Codex: env CODEX_HOME=.*claude-code.* codex -c .* resume thr_[a-z0-9]+/i);
 });
 
 test("cancel stops an active background job and marks it cancelled", async (t) => {
@@ -2163,7 +2207,7 @@ test("commands lazily start and reuse one shared app-server after first use", as
   assert.equal(cleanup.status, 0, cleanup.stderr);
 });
 
-test("setup reuses an existing shared app-server without starting another one", () => {
+test("setup reuses an existing isolated task app-server without starting another one", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   const fakeStatePath = path.join(binDir, "fake-codex-state.json");
@@ -2177,13 +2221,13 @@ test("setup reuses an existing shared app-server without starting another one", 
 
   const env = buildEnv(binDir);
 
-  const review = run("node", [SCRIPT, "review"], {
+  const task = run("node", [SCRIPT, "task", "initial task"], {
     cwd: repo,
     env
   });
-  assert.equal(review.status, 0, review.stderr);
+  assert.equal(task.status, 0, task.stderr);
 
-  const brokerSession = loadBrokerSession(repo);
+  const brokerSession = loadBrokerSession(repo, resolveTaskCodexHome(env));
   if (!brokerSession) {
     return;
   }
@@ -2569,7 +2613,7 @@ test("task fails visibly when the codex app-server dies mid-turn and the shared 
   assert.match(payload.latestFinished.errorMessage, /closed before the turn completed/);
 
   // The broker must not linger as a zombie in front of a dead app-server.
-  const brokerSession = loadBrokerSession(repo);
+  const brokerSession = loadBrokerSession(repo, resolveTaskCodexHome(env));
   if (brokerSession?.endpoint?.startsWith("unix:")) {
     const socketPath = brokerSession.endpoint.slice("unix:".length);
     await waitFor(() => !fs.existsSync(socketPath), { timeoutMs: 5000 });
@@ -2601,7 +2645,7 @@ test("broker interrupts a turn whose worker was killed and status reports the lo
     return job?.status === "running" && job.threadId && job.turnId ? job : null;
   }, { timeoutMs: 15000 });
 
-  const brokerSession = loadBrokerSession(repo);
+  const brokerSession = loadBrokerSession(repo, resolveTaskCodexHome(env));
   if (!brokerSession) {
     return;
   }

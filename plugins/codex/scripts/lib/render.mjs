@@ -1,3 +1,5 @@
+import { codexCommandForHome } from "./codex-home.mjs";
+
 function severityRank(severity) {
   switch (severity) {
     case "critical":
@@ -103,7 +105,7 @@ function formatCodexResumeCommand(job) {
   if (!job?.threadId) {
     return null;
   }
-  return `codex resume ${job.threadId}`;
+  return `${codexCommandForHome(job.codexHome)} resume ${job.threadId}`;
 }
 
 function formatLastActivity(job) {
@@ -414,7 +416,7 @@ export function renderJobStatusReport(job) {
 
 export function renderStoredJobResult(job, storedJob) {
   const threadId = storedJob?.threadId ?? job.threadId ?? null;
-  const resumeCommand = threadId ? `codex resume ${threadId}` : null;
+  const resumeCommand = formatCodexResumeCommand({ threadId, codexHome: storedJob?.codexHome ?? job.codexHome });
   if (isStructuredReviewStoredResult(storedJob) && storedJob?.rendered) {
     const output = storedJob.rendered.endsWith("\n") ? storedJob.rendered : `${storedJob.rendered}\n`;
     if (!threadId) {

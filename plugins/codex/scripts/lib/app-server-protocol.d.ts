@@ -49,6 +49,7 @@ export type ThreadResumeParams = Omit<RawThreadResumeParams, "persistExtendedHis
 
 export interface CodexAppServerClientOptions {
   env?: NodeJS.ProcessEnv;
+  codexHome?: string | null;
   clientInfo?: ClientInfo;
   capabilities?: InitializeCapabilities;
   brokerEndpoint?: string;

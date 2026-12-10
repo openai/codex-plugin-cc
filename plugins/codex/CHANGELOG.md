@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.8
+
+- Save new rescue and stop-gate sessions in a dedicated Codex home so they stay out of the desktop Activity view.
+- Print resume commands for the home that created each session. Use `/codex:transfer` to open the current Claude Code conversation in the desktop app.
+
 ## 1.0.7
 
 - Fix background and foreground Codex jobs getting stuck in `running`/`queued` forever when the process running them died (Claude Code Bash timeout, session end, crash, reboot). `/codex:status`, `/codex:result`, `/codex:cancel`, and the stop hook now reconcile every active job against process liveness and the per-job file before reporting it.

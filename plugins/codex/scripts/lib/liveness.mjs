@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
+import { codexCommandForHome } from "./codex-home.mjs";
 import { listJobs, readJobFile, resolveJobFile, upsertJob, withStateLock, writeJobFile } from "./state.mjs";
 
 /**
@@ -171,7 +172,7 @@ export function buildWorkerLossMessage(job, reason) {
   const parts = [`Codex job ${job.id} stopped without recording a result: ${reason}.`];
   if (job.threadId) {
     parts.push(
-      `The Codex thread ${job.threadId} may still be running or may have finished inside the Codex runtime; inspect it with \`codex resume ${job.threadId}\`.`
+      `The Codex thread ${job.threadId} may still be running or may have finished inside the Codex runtime. Inspect it with \`${codexCommandForHome(job.codexHome)} resume ${job.threadId}\`.`
     );
   }
   parts.push(
