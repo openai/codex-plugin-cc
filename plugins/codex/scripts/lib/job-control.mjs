@@ -237,6 +237,10 @@ function matchJobAcrossWorkspaces(reference, predicate = () => true, options = {
   for (const job of options.currentJobs ?? []) {
     addJob(job, options.currentWorkspaceRoot ?? job.workspaceRoot);
   }
+  const localExact = entries.find((entry) => entry.job.id === reference);
+  if (localExact) {
+    return localExact;
+  }
   for (const job of listJobsAcrossWorkspaces()) {
     addJob(job, job.workspaceRoot);
   }
@@ -337,8 +341,11 @@ export function resolveResultJob(cwd, reference) {
         (job) => job.status === "queued" || job.status === "running",
         { currentWorkspaceRoot: workspaceRoot, currentJobs: jobs }
       )
-    : null;
-  if (active) {
+    : {
+        workspaceRoot,
+        job: matchJobReference(jobs, null, (job) => job.status === "queued" || job.status === "running")
+      };
+  if (active?.job) {
     throw new Error(
       `Job ${active.job.id} is still ${active.job.status}. Check /codex:status and try again once it finishes.`
     );

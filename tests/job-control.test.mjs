@@ -10,6 +10,53 @@ import {
 } from "../plugins/codex/scripts/lib/job-control.mjs";
 import { resolveStateFile, saveState, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
 import { initGitRepo, makeTempDir } from "./helpers.mjs";
+import { SESSION_ID_ENV } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
+
+test("exact local status and result remain available when the shared registry cannot be scanned", (t) => {
+  const previousPluginData = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.CLAUDE_PLUGIN_DATA = makeTempDir();
+  const workspace = makeTempDir();
+  try {
+    initGitRepo(workspace);
+    const job = completedJob("task-local-exact", workspace);
+    saveCompletedJob(workspace, job);
+    t.mock.method(fs, "readdirSync", () => {
+      throw new Error("Shared registry unavailable");
+    });
+    assert.equal(buildSingleJobSnapshot(workspace, job.id).job.id, job.id);
+    assert.equal(resolveResultJob(workspace, job.id).job.id, job.id);
+  } finally {
+    if (previousPluginData == null) delete process.env.CLAUDE_PLUGIN_DATA;
+    else process.env.CLAUDE_PLUGIN_DATA = previousPluginData;
+  }
+});
+
+test("implicit result reports active jobs only from the current session", () => {
+  const previousPluginData = process.env.CLAUDE_PLUGIN_DATA;
+  const previousSession = process.env[SESSION_ID_ENV];
+  process.env.CLAUDE_PLUGIN_DATA = makeTempDir();
+  process.env[SESSION_ID_ENV] = "current-session";
+  const workspace = makeTempDir();
+  try {
+    initGitRepo(workspace);
+    for (const status of ["queued", "running"]) {
+      saveState(workspace, { jobs: [
+        { ...completedJob("other-job", workspace), status: "running", sessionId: "other-session" },
+        { ...completedJob("current-job", workspace), status, sessionId: "current-session" }
+      ] });
+      assert.throws(() => resolveResultJob(workspace), new RegExp(`Job current-job is still ${status}`));
+    }
+    saveState(workspace, { jobs: [
+      { ...completedJob("other-job", workspace), status: "running", sessionId: "other-session" }
+    ] });
+    assert.throws(() => resolveResultJob(workspace), /No finished Codex jobs/);
+  } finally {
+    if (previousPluginData == null) delete process.env.CLAUDE_PLUGIN_DATA;
+    else process.env.CLAUDE_PLUGIN_DATA = previousPluginData;
+    if (previousSession == null) delete process.env[SESSION_ID_ENV];
+    else process.env[SESSION_ID_ENV] = previousSession;
+  }
+});
 
 function completedJob(id, workspaceRoot) {
   return {
