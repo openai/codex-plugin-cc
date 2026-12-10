@@ -174,6 +174,42 @@ test("cross-workspace lookup rejects ambiguous prefixes", () => {
   }
 });
 
+for (const exactActiveId of [false, true]) {
+  test(`explicit results ${exactActiveId ? "prefer exact active IDs" : "reject mixed-status prefix ambiguity"}`, () => {
+    const previousPluginData = process.env.CLAUDE_PLUGIN_DATA;
+    const currentWorkspace = makeTempDir();
+    const otherWorkspace = makeTempDir();
+    process.env.CLAUDE_PLUGIN_DATA = makeTempDir();
+
+    try {
+      for (const status of ["queued", "running"]) {
+        for (const activeWorkspace of [currentWorkspace, otherWorkspace]) {
+          const finishedWorkspace = activeWorkspace === currentWorkspace ? otherWorkspace : currentWorkspace;
+          const activeId = exactActiveId ? "task-mixed" : "task-mixed-active";
+          saveCompletedJob(activeWorkspace, {
+            ...completedJob(activeId, activeWorkspace),
+            status
+          });
+          saveCompletedJob(finishedWorkspace, completedJob("task-mixed-finished", finishedWorkspace));
+
+          if (exactActiveId) {
+            assert.equal(buildSingleJobSnapshot(currentWorkspace, "task-mixed").job.id, activeId);
+          } else {
+            assert.throws(() => buildSingleJobSnapshot(currentWorkspace, "task-mixed"), /ambiguous/);
+          }
+          assert.throws(
+            () => resolveResultJob(currentWorkspace, "task-mixed"),
+            exactActiveId ? new RegExp(`Job ${activeId} is still ${status}`) : /ambiguous/
+          );
+        }
+      }
+    } finally {
+      if (previousPluginData == null) delete process.env.CLAUDE_PLUGIN_DATA;
+      else process.env.CLAUDE_PLUGIN_DATA = previousPluginData;
+    }
+  });
+}
+
 test("cross-workspace lookup ignores records stored under the wrong workspace key", () => {
   const previousPluginData = process.env.CLAUDE_PLUGIN_DATA;
   const pluginData = makeTempDir();

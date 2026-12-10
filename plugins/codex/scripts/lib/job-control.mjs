@@ -319,6 +319,12 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const jobs = sortJobsNewestFirst(reference ? listJobs(workspaceRoot) : filterJobsForCurrentSession(listJobs(workspaceRoot)));
+  const explicitMatch = reference
+    ? matchJobAcrossWorkspaces(reference, () => true, {
+        currentWorkspaceRoot: workspaceRoot,
+        currentJobs: jobs
+      })
+    : null;
   if (!reference) {
     const selected = matchJobReference(
       jobs,
@@ -329,28 +335,19 @@ export function resolveResultJob(cwd, reference) {
     if (selected) {
       return { workspaceRoot, job: selected };
     }
-  } else {
-    const finished = matchJobAcrossWorkspaces(
-      reference,
-      (job) => job.status === "completed" || job.status === "failed" || job.status === "cancelled",
-      { currentWorkspaceRoot: workspaceRoot, currentJobs: jobs }
-    );
-    if (finished) {
-      return finished;
-    }
+  } else if (explicitMatch && (
+    explicitMatch.job.status === "completed" || explicitMatch.job.status === "failed" || explicitMatch.job.status === "cancelled"
+  )) {
+    return explicitMatch;
   }
 
   const active = reference
-    ? matchJobAcrossWorkspaces(
-        reference,
-        (job) => job.status === "queued" || job.status === "running",
-        { currentWorkspaceRoot: workspaceRoot, currentJobs: jobs }
-      )
+    ? explicitMatch
     : {
         workspaceRoot,
         job: matchJobReference(jobs, null, (job) => job.status === "queued" || job.status === "running")
       };
-  if (active?.job) {
+  if (active?.job && (active.job.status === "queued" || active.job.status === "running")) {
     throw new Error(
       `Job ${active.job.id} is still ${active.job.status}. Check /codex:status and try again once it finishes.`
     );
