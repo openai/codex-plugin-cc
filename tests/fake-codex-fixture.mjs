@@ -368,12 +368,14 @@ rl.on("line", (line) => {
           throw new Error("missing external session migration");
         }
         const sourcePath = fs.realpathSync(session.path);
+        const ledgerSourcePath = path.toNamespacedPath(sourcePath);
         const contents = fs.readFileSync(sourcePath, "utf8");
         const contentSha256 = crypto.createHash("sha256").update(contents).digest("hex");
         const ledger = loadImportLedger();
         let record = ledger.records.find(
-          (candidate) => candidate.source_path === sourcePath && candidate.content_sha256 === contentSha256
+          (candidate) => candidate.source_path === ledgerSourcePath
         );
+        const alreadyImported = Boolean(record);
         let thread;
         if (record) {
           thread = ensureThread(state, record.imported_thread_id);
@@ -384,12 +386,13 @@ rl.on("line", (line) => {
             .filter((entry) => entry.type === "user" || entry.type === "assistant")
             .map((entry) => ({ role: entry.type, text: entry.message?.content || "" }));
           thread = nextThread(state, session.cwd, false);
+          thread.id = crypto.randomUUID();
           thread.name = title;
           thread.preview = messages.find((entry) => entry.role === "user")?.text || "";
           thread.visibleMessages = messages;
           state.lastExternalAgentImport = { sourcePath, threadId: thread.id, messages };
           record = {
-            source_path: sourcePath,
+            source_path: ledgerSourcePath,
             content_sha256: contentSha256,
             imported_thread_id: thread.id,
             imported_at: now(),
@@ -399,8 +402,22 @@ rl.on("line", (line) => {
           saveState(state);
           saveImportLedger(ledger);
         }
-        send({ id: message.id, result: {} });
-        send({ method: "externalAgentConfig/import/completed", params: {} });
+        send({ id: message.id, result: { importId: "fake-import" } });
+        send({
+          method: "externalAgentConfig/import/completed",
+          params: {
+            importId: "fake-import",
+            itemTypeResults: alreadyImported ? [] : [
+              { itemType: "SESSIONS", successes: [{ source: ledgerSourcePath, target: thread.id }], failures: [] }
+            ]
+          }
+        });
+        break;
+      }
+
+      case "thread/read": {
+        const thread = ensureThread(state, message.params.threadId);
+        send({ id: message.id, result: { thread: buildThread(thread) } });
         break;
       }
 
