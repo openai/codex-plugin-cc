@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { text } from "node:stream/consumers";
 
 export function ensureAbsolutePath(cwd, maybePath) {
   return path.isAbsolute(maybePath) ? maybePath : path.resolve(cwd, maybePath);
@@ -30,6 +31,11 @@ export function isProbablyText(buffer) {
     }
   }
   return true;
+}
+
+export async function readHookInput(input) {
+  const raw = (await text(input)).trim();
+  return raw ? JSON.parse(raw) : {};
 }
 
 export function readStdinIfPiped() {
