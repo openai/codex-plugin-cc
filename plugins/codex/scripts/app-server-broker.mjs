@@ -336,7 +336,9 @@ async function main() {
     }
   }
 
-  appClient.setNotificationHandler(routeNotification);
+  // Let preceding response continuations claim their threads before routing the
+  // next line, even if readline emits the entire batch in one synchronous call.
+  appClient.setNotificationHandler((message) => queueMicrotask(() => routeNotification(message)));
 
   const server = net.createServer((socket) => {
     sockets.add(socket);

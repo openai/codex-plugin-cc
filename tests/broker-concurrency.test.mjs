@@ -99,6 +99,16 @@ rl.on("line", (line) => {
       send({ id: message.id, result: { thread: { id, cwd: message.params.cwd || process.cwd() } } });
       break;
     }
+    case "review/start": {
+      const reviewThreadId = "review_" + message.params.threadId;
+      const messages = [
+        { id: message.id, result: { reviewThreadId } },
+        { method: "thread/started", params: { thread: { id: reviewThreadId } } },
+        { method: "item/completed", params: { threadId: reviewThreadId, item: { type: "reasoning", id: "review-item" } } }
+      ];
+      process.stdout.write(messages.map((m) => JSON.stringify(m)).join("\\n") + "\\n");
+      break;
+    }
     case "turn/start": {
       const threadId = message.params.threadId;
       const turnId = "turn_" + state.nextTurnId++;
@@ -330,6 +340,36 @@ test("shared broker multiplexes concurrent turns, routes subagent threads to own
   }
 });
 
+test("coalesced detached review notifications reach only the requesting client", async () => {
+  const binDir = makeTempDir("cxc-bin-");
+  installConcurrentFakeCodex(binDir);
+  const env = buildIsolatedEnv(binDir, makeTempDir("cxc-data-"));
+  const workspace = makeTempDir();
+  const clients = [];
+  try {
+    clients.push(await CodexAppServerClient.connect(workspace, { env }));
+    clients.push(await CodexAppServerClient.connect(workspace, { env }));
+    const [task, reviewer] = clients;
+    const taskEvents = [];
+    const reviewEvents = [];
+    task.setNotificationHandler((event) => taskEvents.push(event));
+    reviewer.setNotificationHandler((event) => reviewEvents.push(event));
+    const { thread } = await reviewer.request("thread/start", { cwd: workspace });
+    const { reviewThreadId } = await reviewer.request("review/start", { threadId: thread.id, delivery: "detached" });
+    // Read a subsequent response on each socket before checking for stray notifications.
+    await Promise.all(clients.map((client) => client.request("thread/start", { cwd: workspace })));
+    assert.equal(reviewEvents[0].params.thread.id, reviewThreadId);
+    assert.equal(reviewEvents[1].params.threadId, reviewThreadId);
+    assert.deepEqual(taskEvents, []);
+  } finally {
+    await Promise.all(clients.map((client) => client.close()));
+    const session = loadBrokerSession(workspace, env);
+    if (session) {
+      await sendBrokerShutdown(session.endpoint);
+    }
+  }
+});
+
 test("SessionEnd drains shared broker without killing another client's active turn", async () => {
   const workspaceA = makeTempDir("cxc-ws-a-");
   const workspaceB = makeTempDir("cxc-ws-b-");
@@ -444,6 +484,44 @@ test("a separate cancel client still reaches the same broker while other clients
   }
   await waitFor(() => !isProcessAlive(session.pid));
   assert.equal(loadBrokerSession(workspace, env), null);
+});
+
+test("an empty search entry or relative Codex home makes broker lookup cwd-dependent", () => {
+  const a = makeTempDir();
+  const b = makeTempDir();
+  const env = { CLAUDE_PLUGIN_DATA: makeTempDir(), PATH: path.dirname(process.execPath) };
+  assert.equal(resolveBrokerStateDir(env, a), resolveBrokerStateDir(env, b));
+  for (const settings of [{ PATH: path.delimiter + env.PATH }, { CODEX_HOME: ".codex" }]) {
+    const local = { ...env, ...settings };
+    assert.notEqual(resolveBrokerStateDir(local, a), resolveBrokerStateDir(local, b));
+  }
+});
+
+test("relative PATH entries select a separate broker for each workspace", async () => {
+  const workspaces = [makeTempDir(), makeTempDir()];
+  const states = workspaces.map((workspace) => {
+    const bin = path.join(workspace, "bin");
+    fs.mkdirSync(bin);
+    return installConcurrentFakeCodex(bin);
+  });
+  const env = buildIsolatedEnv("./bin", makeTempDir("cxc-data-"));
+  const sessions = [];
+  try {
+    for (const workspace of workspaces) {
+      sessions.push(await ensureBrokerSession(workspace, { env }));
+    }
+    assert.notEqual(sessions[0].endpoint, sessions[1].endpoint);
+    for (const [i, workspace] of workspaces.entries()) {
+      assert.equal(loadBrokerSession(workspace, env).endpoint, sessions[i].endpoint);
+      assert.equal(JSON.parse(fs.readFileSync(states[i], "utf8")).appServerStarts, 1);
+    }
+    clearBrokerSession(workspaces[0], env);
+    assert.equal(loadBrokerSession(workspaces[1], env).endpoint, sessions[1].endpoint);
+  } finally {
+    for (const endpoint of new Set(sessions.map((s) => s?.endpoint).filter(Boolean))) {
+      await sendBrokerShutdown(endpoint);
+    }
+  }
 });
 
 test("one plugin data root isolates different app-server environments", async () => {

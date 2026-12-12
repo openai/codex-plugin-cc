@@ -107,26 +107,31 @@ const INVOCATION_KEYS = new Set([
   "CODEX_COMPANION_SESSION_ID", "CODEX_COMPANION_TRANSCRIPT_PATH"
 ]);
 
-export function resolveBrokerStateDir(env = process.env) {
+export function resolveBrokerStateDir(env = process.env, cwd = process.cwd()) {
   const scope = createHash("sha256");
+  let dependsOnCwd = false;
   for (const key of Object.keys(env).sort()) {
     if (!INVOCATION_KEYS.has(key) && env[key] !== undefined) {
-      scope.update(key).update("\0").update(String(env[key])).update("\0");
+      const value = String(env[key]);
+      scope.update(key).update("\0").update(value).update("\0");
+      const name = process.platform === "win32" ? key.toUpperCase() : key;
+      // A relative or empty search entry can select a different codex in each cwd.
+      if (name === "PATH" && value.split(path.delimiter).some((entry) => !path.isAbsolute(entry))) {
+        dependsOnCwd = true;
+      }
+      if (name === "CODEX_HOME" && value && !path.isAbsolute(value)) {
+        dependsOnCwd = true;
+      }
     }
+  }
+  if (dependsOnCwd) {
+    scope.update("cwd\0").update(path.resolve(cwd));
   }
   return path.join(resolveStateRoot(env), "brokers", scope.digest("hex"));
 }
 
-function resolveBrokerStateFile(env = process.env) {
-  return path.join(resolveBrokerStateDir(env), BROKER_STATE_FILE);
-}
-
-function resolveBrokerLockDir(env = process.env) {
-  return path.join(resolveBrokerStateDir(env), BROKER_LOCK_DIR);
-}
-
-export function loadBrokerSession(_cwd, env = process.env) {
-  const stateFile = resolveBrokerStateFile(env);
+export function loadBrokerSession(cwd, env = process.env) {
+  const stateFile = path.join(resolveBrokerStateDir(env, cwd), BROKER_STATE_FILE);
   if (!fs.existsSync(stateFile)) {
     return null;
   }
@@ -138,17 +143,17 @@ export function loadBrokerSession(_cwd, env = process.env) {
   }
 }
 
-export function saveBrokerSession(_cwd, session, env = process.env) {
-  const stateDir = resolveBrokerStateDir(env);
-  const stateFile = resolveBrokerStateFile(env);
+export function saveBrokerSession(cwd, session, env = process.env) {
+  const stateDir = resolveBrokerStateDir(env, cwd);
+  const stateFile = path.join(stateDir, BROKER_STATE_FILE);
   fs.mkdirSync(stateDir, { recursive: true });
   const tempFile = `${stateFile}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tempFile, `${JSON.stringify(session, null, 2)}\n`, "utf8");
   fs.renameSync(tempFile, stateFile);
 }
 
-export function clearBrokerSession(_cwd, env = process.env) {
-  const stateFile = resolveBrokerStateFile(env);
+export function clearBrokerSession(cwd, env = process.env) {
+  const stateFile = path.join(resolveBrokerStateDir(env, cwd), BROKER_STATE_FILE);
   try {
     fs.unlinkSync(stateFile);
   } catch (error) {
@@ -178,8 +183,8 @@ function releaseBrokerLock(lockDir) {
 }
 
 async function acquireBrokerLock(cwd, env, timeoutMs) {
-  const stateDir = resolveBrokerStateDir(env);
-  const lockDir = resolveBrokerLockDir(env);
+  const stateDir = resolveBrokerStateDir(env, cwd);
+  const lockDir = path.join(stateDir, BROKER_LOCK_DIR);
   const staleLockMs = Math.max(timeoutMs, 30_000);
   fs.mkdirSync(stateDir, { recursive: true });
 
