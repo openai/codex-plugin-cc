@@ -752,7 +752,7 @@ async function resumeThread(client, threadId, cwd, options = {}) {
 }
 
 async function unsubscribeThread(client, threadId) {
-  if (!threadId || client.closed) {
+  if (!threadId || client.closed || client.exitResolved) {
     return;
   }
   try {

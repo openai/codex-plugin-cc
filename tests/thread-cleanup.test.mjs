@@ -152,6 +152,56 @@ test("broker unsubscribes leaked threads when a client disconnects abruptly", as
   }
 });
 
+test("cleanup cannot enqueue requests after the broker connection exits", async () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const env = buildEnv(binDir);
+  let client;
+  try {
+    const session = await ensureBrokerSession(repo, { env });
+    client = await CodexAppServerClient.connect(repo, { env, brokerEndpoint: session.endpoint });
+    client.socket.destroy();
+    await client.exitPromise;
+    assert.equal(client.closed, false);
+    const cleanup = client.request("thread/unsubscribe", { threadId: "disconnected" });
+    assert.equal(client.pending.size, 0);
+    await assert.rejects(cleanup, /connection closed/);
+  } finally {
+    await client?.close();
+    shutdownBroker(repo, env);
+  }
+});
+
+test("an explicit unsubscribe releases only the calling socket's subscription", async () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const env = buildEnv(binDir);
+  const readState = () => JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  const clients = [];
+  try {
+    const session = await ensureBrokerSession(repo, { env });
+    for (let i = 0; i < 2; i++) {
+      clients.push(await CodexAppServerClient.connect(repo, { env, brokerEndpoint: session.endpoint }));
+    }
+    const [first, second] = clients;
+    const { thread } = await first.request("thread/start", { cwd: repo, ephemeral: false });
+    const threadId = thread.id;
+    await second.request("thread/resume", { threadId, cwd: repo });
+    const result = await first.request("thread/unsubscribe", { threadId });
+    assert.equal(result.status, "unsubscribed");
+    assert.deepEqual(readState().loadedThreads, [threadId]);
+    assert.deepEqual(readState().unsubscribedThreads, []);
+    await second.request("thread/unsubscribe", { threadId });
+    assert.deepEqual(readState().loadedThreads, []);
+    assert.deepEqual(readState().unsubscribedThreads, [threadId]);
+  } finally {
+    await Promise.all(clients.map((client) => client.close()));
+    shutdownBroker(repo, env);
+  }
+});
+
 test("invocations succeed when older Codex CLI does not support thread/unsubscribe", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();

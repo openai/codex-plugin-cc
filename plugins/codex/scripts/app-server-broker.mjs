@@ -261,6 +261,13 @@ async function main() {
           continue;
         }
 
+        // The upstream connection owns one subscription shared by all broker clients.
+        if (message.method === "thread/unsubscribe" && isThreadTrackedByOtherSocket(message.params?.threadId, socket)) {
+          untrackSocketThread(socket, message.params.threadId);
+          send(socket, { id: message.id, result: { status: "unsubscribed" } });
+          continue;
+        }
+
         const isStreaming = STREAMING_METHODS.has(message.method);
         activeRequestSocket = socket;
 

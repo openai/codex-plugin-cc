@@ -62,6 +62,7 @@ class AppServerClientBase {
     this.nextId = 1;
     this.stderr = "";
     this.closed = false;
+    this.exitResolved = false;
     this.exitError = null;
     /** @type {AppServerNotificationHandler | null} */
     this.notificationHandler = null;
@@ -86,6 +87,9 @@ class AppServerClientBase {
   request(method, params) {
     if (this.closed) {
       throw new Error("codex app-server client is closed.");
+    }
+    if (this.exitResolved) {
+      return Promise.reject(this.exitError ?? new Error("codex app-server connection closed."));
     }
 
     const id = this.nextId;
