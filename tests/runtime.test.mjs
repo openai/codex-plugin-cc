@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
+import { buildEnv as fakeEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import {
   clearBrokerSession,
@@ -23,6 +23,13 @@ const STOP_HOOK = path.join(PLUGIN_ROOT, "scripts", "stop-review-gate-hook.mjs")
 const SESSION_HOOK = path.join(PLUGIN_ROOT, "scripts", "session-lifecycle-hook.mjs");
 
 let previousPluginDataDir;
+const runtimeEnvs = new Set();
+
+function buildEnv(binDir) {
+  const env = fakeEnv(binDir);
+  runtimeEnvs.add(env);
+  return env;
+}
 
 test.beforeEach(() => {
   previousPluginDataDir = process.env.CLAUDE_PLUGIN_DATA;
@@ -30,12 +37,15 @@ test.beforeEach(() => {
 });
 
 test.afterEach(async () => {
-  const brokerSession = loadBrokerSession(ROOT);
-  if (brokerSession?.endpoint) {
-    await sendBrokerShutdown(brokerSession.endpoint);
-    teardownBrokerSession(brokerSession);
-    clearBrokerSession(ROOT);
+  for (const env of [process.env, ...runtimeEnvs]) {
+    const brokerSession = loadBrokerSession(ROOT, env);
+    if (brokerSession?.endpoint) {
+      await sendBrokerShutdown(brokerSession.endpoint);
+      teardownBrokerSession(brokerSession);
+      clearBrokerSession(ROOT, env);
+    }
   }
+  runtimeEnvs.clear();
   if (previousPluginDataDir == null) {
     delete process.env.CLAUDE_PLUGIN_DATA;
   } else {
@@ -934,7 +944,7 @@ test("task using the shared broker still completes when Codex spawns subagents",
   });
   assert.equal(review.status, 0, review.stderr);
 
-  if (!loadBrokerSession(repo)) {
+  if (!loadBrokerSession(repo, env)) {
     return;
   }
 
@@ -2163,7 +2173,7 @@ test("commands lazily start and reuse one shared app-server after first use", as
   });
   assert.equal(review.status, 0, review.stderr);
 
-  const brokerSession = loadBrokerSession(repo);
+  const brokerSession = loadBrokerSession(repo, env);
   if (!brokerSession) {
     return;
   }
@@ -2208,7 +2218,7 @@ test("setup reuses an existing shared app-server without starting another one", 
   });
   assert.equal(review.status, 0, review.stderr);
 
-  const brokerSession = loadBrokerSession(repo);
+  const brokerSession = loadBrokerSession(repo, env);
   if (!brokerSession) {
     return;
   }
@@ -2249,7 +2259,7 @@ test("status reports shared session runtime when a lazy broker is active", () =>
   });
   assert.equal(review.status, 0, review.stderr);
 
-  if (!loadBrokerSession(repo)) {
+  if (!loadBrokerSession(repo, buildEnv(binDir))) {
     return;
   }
 

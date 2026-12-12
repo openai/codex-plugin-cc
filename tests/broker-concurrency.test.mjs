@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
@@ -11,6 +12,7 @@ import {
   clearBrokerSession,
   ensureBrokerSession,
   loadBrokerSession,
+  resolveBrokerStateDir,
   sendBrokerShutdown,
   teardownBrokerSession,
   waitForBrokerEndpoint
@@ -156,6 +158,11 @@ rl.on("line", (line) => {
       }, delayMs);
       break;
     }
+    case "turn/interrupt":
+      // A stalled app-server must not hold SessionEnd open indefinitely.
+      state.interrupts = [...(state.interrupts || []), message.params.turnId];
+      saveState(state);
+      break;
     default:
       send({ id: message.id, error: { code: -32601, message: "Unsupported method: " + message.method } });
       break;
@@ -197,9 +204,9 @@ test("concurrent ensureBrokerSession across two workspaces shares one broker and
     assert.ok(second?.endpoint, "workspaceB should obtain a broker session");
     assert.equal(first.endpoint, second.endpoint, "both workspaces must share one broker endpoint");
     assert.equal(
-      fs.existsSync(path.join(resolveStateRoot(env), "broker.json")),
+      fs.existsSync(path.join(resolveBrokerStateDir(env), "broker.json")),
       true,
-      "broker.json should live in the shared state root"
+      "broker.json should live in the shared runtime directory"
     );
 
     const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
@@ -439,6 +446,56 @@ test("a separate cancel client still reaches the same broker while other clients
   assert.equal(loadBrokerSession(workspace, env), null);
 });
 
+test("one plugin data root isolates different app-server environments", async () => {
+  const binDir = makeTempDir("cxc-bin-");
+  installFakeCodex(binDir);
+  const workspace = makeTempDir();
+  const env = buildIsolatedEnv(binDir, makeTempDir("cxc-data-"), { CODEX_HOME: makeTempDir() });
+  const other = { ...env, CODEX_HOME: makeTempDir() };
+  const provider = { ...env, CUSTOM_PROVIDER: "alternative" };
+  const sessions = [];
+  try {
+    for (const runtime of [env, other, provider]) {
+      sessions.push(await ensureBrokerSession(workspace, { env: runtime }));
+    }
+    assert.equal(new Set(sessions.map((s) => s.endpoint)).size, 3);
+    assert.equal(loadBrokerSession(workspace, { ...env, PWD: makeTempDir(), CODEX_COMPANION_SESSION_ID: "b" }).endpoint, sessions[0].endpoint);
+    assert.equal(loadBrokerSession(workspace, other).endpoint, sessions[1].endpoint);
+    assert.equal(loadBrokerSession(workspace, provider).endpoint, sessions[2].endpoint);
+  } finally {
+    for (const endpoint of new Set(sessions.map((s) => s?.endpoint).filter(Boolean))) {
+      await sendBrokerShutdown(endpoint);
+    }
+  }
+});
+
+test("SessionEnd cleans up all jobs within one deadline when interrupt replies stall", async () => {
+  const workspace = makeTempDir();
+  const binDir = makeTempDir("cxc-bin-");
+  const statePath = installConcurrentFakeCodex(binDir);
+  const env = buildIsolatedEnv(binDir, makeTempDir("cxc-data-"));
+  const stateDir = path.join(resolveStateRoot(env), path.basename(resolveStateDir(workspace)));
+  fs.mkdirSync(stateDir, { recursive: true });
+  const jobs = ["one", "two", "three", "four"].map((id) => ({
+    id, status: "running", sessionId: "ending", threadId: "thread-" + id, turnId: id
+  }));
+  fs.writeFileSync(path.join(stateDir, "state.json"), JSON.stringify({ jobs }));
+  const other = await CodexAppServerClient.connect(workspace, { env });
+  try {
+    const hook = spawnSync(process.execPath, [SESSION_HOOK, "SessionEnd"], {
+      cwd: workspace, env, timeout: 4500, encoding: "utf8",
+      input: JSON.stringify({ cwd: workspace, session_id: "ending" })
+    });
+    assert.equal(hook.status, 0, hook.stderr);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8")).jobs, []);
+    assert.deepEqual(JSON.parse(fs.readFileSync(statePath, "utf8")).interrupts?.sort(), jobs.map((j) => j.id).sort());
+  } finally {
+    await other.close();
+    const session = loadBrokerSession(workspace, env);
+    if (session) await sendBrokerShutdown(session.endpoint);
+  }
+});
+
 test("broker exits automatically after idle timeout when no clients are connected", async () => {
   const workspace = makeTempDir("cxc-ws-idle-");
   const binDir = makeTempDir("cxc-bin-");
@@ -469,7 +526,7 @@ test("ensureBrokerSession recovers from a stale broker.lock directory", async ()
   installFakeCodex(binDir);
   const env = buildIsolatedEnv(binDir, pluginDataDir);
 
-  const stateRoot = resolveStateRoot(env);
+  const stateRoot = resolveBrokerStateDir(env);
   const lockDir = path.join(stateRoot, "broker.lock");
   fs.mkdirSync(lockDir, { recursive: true });
   const staleTime = new Date(Date.now() - 60_000);

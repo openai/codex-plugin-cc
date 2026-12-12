@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -43,20 +44,47 @@ export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000) {
   return false;
 }
 
-export async function sendBrokerShutdown(endpoint) {
+// SessionEnd has five seconds for all jobs, worker cleanup and broker shutdown.
+function sendBrokerControl(endpoint, method, params, timeoutMs) {
   return new Promise((resolve) => {
     const socket = connectToEndpoint(endpoint);
+    let connected = false;
+    let buffer = "";
+    const deadline = setTimeout(finish, timeoutMs);
+    function finish() {
+      clearTimeout(deadline);
+      socket.destroy();
+      // A reachable broker owns teardown even if its reply arrives too late.
+      resolve(connected);
+    }
     socket.setEncoding("utf8");
     socket.on("connect", () => {
-      socket.write(`${JSON.stringify({ id: 1, method: "broker/shutdown", params: {} })}\n`);
+      connected = true;
+      socket.write(`${JSON.stringify({ id: 1, method, params })}\n`);
     });
-    socket.on("data", () => {
-      socket.end();
-      resolve(true);
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const line of lines) {
+        try {
+          if (JSON.parse(line).id === 1) return finish();
+        } catch {
+          return finish();
+        }
+      }
     });
-    socket.on("error", () => resolve(false));
-    socket.on("close", () => resolve(false));
+    socket.on("error", finish);
+    socket.on("close", finish);
   });
+}
+
+export function sendBrokerShutdown(endpoint) {
+  return sendBrokerControl(endpoint, "broker/shutdown", {}, 1000);
+}
+
+export function sendBrokerInterrupt(endpoint, threadId, turnId) {
+  return sendBrokerControl(endpoint, "turn/interrupt", { threadId, turnId }, 1500);
 }
 
 export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile, env = process.env }) {
@@ -72,8 +100,21 @@ export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile
   return child;
 }
 
-function resolveBrokerStateDir(env = process.env) {
-  return resolveStateRoot(env);
+// The app-server inherits its launch environment. Exclude only per-invocation
+// metadata, so different homes, providers and executables never share a broker.
+const INVOCATION_KEYS = new Set([
+  "PWD", "OLDPWD", "SHLVL", "_", "CLAUDE_ENV_FILE", "CLAUDE_CODE_SESSION_ID",
+  "CODEX_COMPANION_SESSION_ID", "CODEX_COMPANION_TRANSCRIPT_PATH"
+]);
+
+export function resolveBrokerStateDir(env = process.env) {
+  const scope = createHash("sha256");
+  for (const key of Object.keys(env).sort()) {
+    if (!INVOCATION_KEYS.has(key) && env[key] !== undefined) {
+      scope.update(key).update("\0").update(String(env[key])).update("\0");
+    }
+  }
+  return path.join(resolveStateRoot(env), "brokers", scope.digest("hex"));
 }
 
 function resolveBrokerStateFile(env = process.env) {

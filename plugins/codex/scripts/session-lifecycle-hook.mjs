@@ -5,13 +5,13 @@ import process from "node:process";
 
 import { terminateProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
-import { interruptAppServerTurn } from "./lib/codex.mjs";
 import { readStoredJob } from "./lib/job-control.mjs";
 import {
   clearBrokerSession,
   LOG_FILE_ENV,
   loadBrokerSession,
   PID_FILE_ENV,
+  sendBrokerInterrupt,
   sendBrokerShutdown,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
@@ -58,18 +58,16 @@ async function cleanupSessionJobs(cwd, sessionId, brokerEndpoint) {
     return;
   }
 
-  for (const job of removedJobs) {
-    const stillRunning = job.status === "queued" || job.status === "running";
-    if (!stillRunning) {
-      continue;
-    }
+  const running = removedJobs.filter((job) => job.status === "queued" || job.status === "running");
+  await Promise.all(running.map(async (job) => {
     if (brokerEndpoint) {
       try {
         const saved = readStoredJob(workspaceRoot, job.id);
-        await interruptAppServerTurn(cwd, {
-          threadId: saved?.threadId ?? job.threadId,
-          turnId: saved?.turnId ?? job.turnId
-        });
+        const threadId = saved?.threadId ?? job.threadId;
+        const turnId = saved?.turnId ?? job.turnId;
+        if (threadId && turnId) {
+          await sendBrokerInterrupt(brokerEndpoint, threadId, turnId);
+        }
       } catch {
         // Still stop the worker if the saved job or broker is unavailable.
       }
@@ -79,7 +77,7 @@ async function cleanupSessionJobs(cwd, sessionId, brokerEndpoint) {
     } catch {
       // Ignore teardown failures during session shutdown.
     }
-  }
+  }));
 
   const latest = loadState(workspaceRoot);
   saveState(workspaceRoot, {
