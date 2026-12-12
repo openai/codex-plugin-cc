@@ -312,6 +312,18 @@ async function main() {
 
     try {
       const result = await appClient.request(message.method, params);
+      if (socket.destroyed || socket.readableEnded || !sockets.has(socket)) {
+        // The worker exited before it could persist the turn ID for SessionEnd.
+        // Other clients may still need the shared app-server.
+        if (message.method === "turn/start" || message.method === "review/start") {
+          const threadId = message.method === "review/start" ? result?.reviewThreadId || params.threadId : params.threadId;
+          const turnId = result?.turn?.id;
+          if (threadId && turnId) {
+            await appClient.request("turn/interrupt", { threadId, turnId });
+          }
+        }
+        return;
+      }
       claimResponseThreads(message.method, result, socket);
       send(socket, { id: message.id, result });
     } catch (error) {

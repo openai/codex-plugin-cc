@@ -79,6 +79,7 @@ const boot = loadState();
 boot.appServerStarts += 1;
 saveState(boot);
 
+let deferredStart;
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   if (!line.trim()) {
@@ -87,6 +88,16 @@ rl.on("line", (line) => {
   const message = JSON.parse(line);
   const state = loadState();
 
+  if (process.env.FAKE_DEFER_START && (message.method === "turn/start" || message.method === "review/start")) {
+    const result = { turn: { id: "late-turn", status: "inProgress" } };
+    if (message.method === "review/start") {
+      result.reviewThreadId = "detached-thread";
+    }
+    deferredStart = { id: message.id, result };
+    send({ method: "fake/startPending", params: {} });
+    return;
+  }
+
   switch (message.method) {
     case "initialize":
       send({ id: message.id, result: { userAgent: "fake-concurrent-app-server" } });
@@ -94,6 +105,10 @@ rl.on("line", (line) => {
     case "initialized":
       break;
     case "thread/start": {
+      if (deferredStart) {
+        send(deferredStart);
+        deferredStart = null;
+      }
       const id = "thr_" + state.nextThreadId++;
       saveState(state);
       send({ id: message.id, result: { thread: { id, cwd: message.params.cwd || process.cwd() } } });
@@ -169,6 +184,11 @@ rl.on("line", (line) => {
       break;
     }
     case "turn/interrupt":
+      if (process.env.FAKE_DEFER_START) {
+        send({ method: "fake/cancelled", params: { target: message.params } });
+        send({ id: message.id, result: {} });
+        break;
+      }
       // A stalled app-server must not hold SessionEnd open indefinitely.
       state.interrupts = [...(state.interrupts || []), message.params.turnId];
       saveState(state);
@@ -369,6 +389,47 @@ test("coalesced detached review notifications reach only the requesting client",
     }
   }
 });
+
+for (const method of ["turn/start", "review/start"]) {
+  test(`a draining broker interrupts an abandoned ${method} when its response arrives`, async () => {
+    const binDir = makeTempDir("cxc-bin-");
+    installConcurrentFakeCodex(binDir);
+    const env = buildIsolatedEnv(binDir, makeTempDir("cxc-data-"), { FAKE_DEFER_START: "1" });
+    const workspace = makeTempDir();
+    const other = await CodexAppServerClient.connect(workspace, { env });
+    const session = loadBrokerSession(workspace, env);
+    let worker;
+    try {
+      worker = await CodexAppServerClient.connect(makeTempDir(), { env });
+      const { thread } = await worker.request("thread/start", {});
+      let held = false;
+      let cancelled;
+      worker.setNotificationHandler((msg) => {
+        if (msg.method === "fake/startPending") held = true;
+      });
+      other.setNotificationHandler((msg) => {
+        if (msg.method === "fake/cancelled") cancelled = msg.params.target;
+      });
+      const pending = assert.rejects(worker.request(method, { threadId: thread.id }), /closed/);
+      await waitFor(() => held);
+      await worker.close();
+      await pending;
+      await sendBrokerShutdown(session.endpoint);
+
+      // The surviving client's request releases the late reply on the shared app-server.
+      const live = await other.request("thread/start", {});
+      assert.notEqual(live.thread.id, thread.id);
+      assert.deepEqual(await waitFor(() => cancelled), {
+        threadId: method === "review/start" ? "detached-thread" : thread.id,
+        turnId: "late-turn"
+      });
+    } finally {
+      await worker?.close();
+      await other.close();
+      await sendBrokerShutdown(session.endpoint);
+    }
+  });
+}
 
 test("SessionEnd drains shared broker without killing another client's active turn", async () => {
   const workspaceA = makeTempDir("cxc-ws-a-");
