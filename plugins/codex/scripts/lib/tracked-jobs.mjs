@@ -16,6 +16,7 @@ function normalizeProgressEvent(value) {
       phase: typeof value.phase === "string" && value.phase.trim() ? value.phase.trim() : null,
       threadId: typeof value.threadId === "string" && value.threadId.trim() ? value.threadId.trim() : null,
       turnId: typeof value.turnId === "string" && value.turnId.trim() ? value.turnId.trim() : null,
+      brokerEndpoint: value.brokerEndpoint,
       stderrMessage: value.stderrMessage == null ? null : String(value.stderrMessage).trim(),
       logTitle: typeof value.logTitle === "string" && value.logTitle.trim() ? value.logTitle.trim() : null,
       logBody: value.logBody == null ? null : String(value.logBody).trimEnd()
@@ -76,6 +77,12 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
     const normalized = normalizeProgressEvent(event);
     const patch = { id: jobId };
     let changed = false;
+
+    // An explicit null identifies a direct worker. Older jobs have no endpoint field.
+    if (normalized.brokerEndpoint !== undefined) {
+      patch.brokerEndpoint = normalized.brokerEndpoint;
+      changed = true;
+    }
 
     if (normalized.phase && normalized.phase !== lastPhase) {
       lastPhase = normalized.phase;

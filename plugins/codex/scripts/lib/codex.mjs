@@ -6,7 +6,7 @@
  * @typedef {import("./app-server-protocol").ThreadStartParams} ThreadStartParams
  * @typedef {import("./app-server-protocol").Turn} Turn
  * @typedef {import("./app-server-protocol").UserInput} UserInput
- * @typedef {((update: string | { message: string, phase: string | null, threadId?: string | null, turnId?: string | null, stderrMessage?: string | null, logTitle?: string | null, logBody?: string | null }) => void)} ProgressReporter
+ * @typedef {((update: string | { message: string, phase: string | null, threadId?: string | null, turnId?: string | null, brokerEndpoint?: string | null, stderrMessage?: string | null, logTitle?: string | null, logBody?: string | null }) => void)} ProgressReporter
  * @typedef {{
  *   threadId: string,
  *   rootThreadId: string,
@@ -957,7 +957,7 @@ export async function getCodexAuthStatus(cwd, options = {}) {
   }
 }
 
-export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
+export async function interruptAppServerTurn(cwd, { threadId, turnId, brokerEndpoint }) {
   if (!threadId || !turnId) {
     return {
       attempted: false,
@@ -967,19 +967,19 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
     };
   }
 
-  const availability = getCodexAvailability(cwd);
-  if (!availability.available) {
-    return {
-      attempted: false,
-      interrupted: false,
-      transport: null,
-      detail: availability.detail
-    };
+  if (brokerEndpoint === null) {
+    return { attempted: false, interrupted: false, transport: "direct", detail: "turn belongs to the worker" };
+  }
+  if (!brokerEndpoint) {
+    const availability = getCodexAvailability(cwd);
+    if (!availability.available) {
+      return { attempted: false, interrupted: false, transport: null, detail: availability.detail };
+    }
   }
 
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    client = await CodexAppServerClient.connect(cwd, { brokerEndpoint, reuseExistingBroker: true });
     await client.request("turn/interrupt", { threadId, turnId });
     return {
       attempted: true,
@@ -1015,7 +1015,8 @@ export async function runAppServerReview(cwd, options = {}) {
     });
     const sourceThreadId = thread.thread.id;
     emitProgress(options.onProgress, `Thread ready (${sourceThreadId}).`, "starting", {
-      threadId: sourceThreadId
+      threadId: sourceThreadId,
+      brokerEndpoint: client.transport === "broker" ? client.endpoint : null
     });
     const delivery = options.delivery ?? "inline";
 
@@ -1121,7 +1122,8 @@ export async function runAppServerTurn(cwd, options = {}) {
     }
 
     emitProgress(options.onProgress, `Thread ready (${threadId}).`, "starting", {
-      threadId
+      threadId,
+      brokerEndpoint: client.transport === "broker" ? client.endpoint : null
     });
 
     const prompt = options.prompt?.trim() || options.defaultPrompt || "";

@@ -60,17 +60,17 @@ async function cleanupSessionJobs(cwd, sessionId, brokerEndpoint) {
 
   const running = removedJobs.filter((job) => job.status === "queued" || job.status === "running");
   await Promise.all(running.map(async (job) => {
-    if (brokerEndpoint) {
-      try {
-        const saved = readStoredJob(workspaceRoot, job.id);
-        const threadId = saved?.threadId ?? job.threadId;
-        const turnId = saved?.turnId ?? job.turnId;
-        if (threadId && turnId) {
-          await sendBrokerInterrupt(brokerEndpoint, threadId, turnId);
-        }
-      } catch {
-        // Still stop the worker if the saved job or broker is unavailable.
+    try {
+      const saved = readStoredJob(workspaceRoot, job.id);
+      const threadId = saved?.threadId ?? job.threadId;
+      const turnId = saved?.turnId ?? job.turnId;
+      const owner = saved?.brokerEndpoint !== undefined ? saved.brokerEndpoint : job.brokerEndpoint;
+      const endpoint = owner === undefined ? brokerEndpoint : owner;
+      if (endpoint && threadId && turnId) {
+        await sendBrokerInterrupt(endpoint, threadId, turnId);
       }
+    } catch {
+      // Still stop the worker if the saved job or broker is unavailable.
     }
     try {
       terminateProcessTree(job.pid ?? Number.NaN);

@@ -9,6 +9,7 @@ import { buildEnv as fakeEnv, installFakeCodex } from "./fake-codex-fixture.mjs"
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import {
   clearBrokerSession,
+  ensureBrokerSession,
   loadBrokerSession,
   saveBrokerSession,
   sendBrokerShutdown,
@@ -1837,6 +1838,44 @@ test("cancel sends turn interrupt to the shared app-server before killing a brok
   });
   assert.equal(cleanup.status, 0, cleanup.stderr);
 });
+
+for (const command of ["SessionEnd", "cancel"]) {
+  test(`${command} interrupts a background job on its own broker after a command-local home override`, async () => {
+    const repo = makeTempDir();
+    initGitRepo(repo);
+    const binDir = makeTempDir();
+    installFakeCodex(binDir, "interruptible-slow-task");
+    const jobEnv = buildEnv(binDir);
+    jobEnv.CODEX_COMPANION_SESSION_ID = "ending";
+    jobEnv.CODEX_HOME = makeTempDir();
+    const hookBin = makeTempDir();
+    installFakeCodex(hookBin);
+    const hookEnv = buildEnv(hookBin);
+    await ensureBrokerSession(repo, { env: hookEnv });
+
+    const launched = run("node", [SCRIPT, "task", "--background", "--json", "test cancellation"], {
+      cwd: repo, env: jobEnv
+    });
+    assert.equal(launched.status, 0, launched.stderr);
+    const { jobId } = JSON.parse(launched.stdout);
+    const jobs = () => JSON.parse(fs.readFileSync(path.join(resolveStateDir(repo), "state.json"), "utf8")).jobs;
+    const job = await waitFor(() => jobs().find((j) => j.id === jobId && j.threadId && j.turnId));
+    const owner = loadBrokerSession(repo, jobEnv);
+    assert.notEqual(owner.endpoint, loadBrokerSession(repo, hookEnv).endpoint);
+
+    const result = command === "SessionEnd"
+      ? run("node", [SESSION_HOOK, "SessionEnd"], {
+          cwd: repo, env: hookEnv, input: JSON.stringify({ cwd: repo, session_id: "ending" })
+        })
+      : run("node", [SCRIPT, "cancel", jobId, "--json"], { cwd: repo, env: hookEnv });
+    assert.equal(result.status, 0, result.stderr);
+    const lastInterrupt = (dir) => JSON.parse(fs.readFileSync(path.join(dir, "fake-codex-state.json"), "utf8")).lastInterrupt;
+    assert.deepEqual(lastInterrupt(binDir), { threadId: job.threadId, turnId: job.turnId });
+    assert.equal(lastInterrupt(hookBin), null);
+    if (command === "SessionEnd") assert.equal(jobs().length, 0);
+    else assert.equal(jobs().find((j) => j.id === jobId).status, "cancelled");
+  });
+}
 
 test("session end fully cleans up jobs for the ending session", async (t) => {
   const repo = makeTempDir();
