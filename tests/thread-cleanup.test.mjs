@@ -202,6 +202,43 @@ test("an explicit unsubscribe releases only the calling socket's subscription", 
   }
 });
 
+for (const behavior of ["hold-resume", "reject-resume"]) {
+  test(`disconnect defers unsubscribe until a pending resume settles (${behavior})`, async () => {
+    const repo = makeTempDir();
+    const binDir = makeTempDir();
+    installFakeCodex(binDir, behavior);
+    const env = buildEnv(binDir);
+    const file = path.join(binDir, "fake-codex-state.json");
+    const state = () => JSON.parse(fs.readFileSync(file, "utf8"));
+    const session = await ensureBrokerSession(repo, { env });
+    const connect = () => CodexAppServerClient.connect(repo, { env, brokerEndpoint: session.endpoint });
+    const first = await connect();
+    const second = await connect();
+    try {
+      const { thread } = await first.request("thread/start", { cwd: repo, ephemeral: false });
+      const threadId = thread.id;
+      const pending = second.request("thread/resume", { threadId, cwd: repo });
+      await waitFor(() => fs.existsSync(file + ".pending"));
+      await first.close();
+      fs.writeFileSync(file + ".release", "");
+      if (behavior === "reject-resume") {
+        await assert.rejects(pending, /resume failed/);
+      } else {
+        await pending;
+        assert.deepEqual(state().loadedThreads, [threadId]);
+        assert.deepEqual(state().unsubscribedThreads, []);
+        await second.request("thread/unsubscribe", { threadId });
+      }
+      await waitFor(() => state().loadedThreads.length === 0);
+      assert.deepEqual(state().unsubscribedThreads, [threadId]);
+    } finally {
+      fs.writeFileSync(file + ".release", "");
+      await Promise.all([first.close(), second.close()]);
+      shutdownBroker(repo, env);
+    }
+  });
+}
+
 test("invocations succeed when older Codex CLI does not support thread/unsubscribe", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();

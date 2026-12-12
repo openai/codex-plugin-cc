@@ -73,15 +73,26 @@ async function main() {
   let shuttingDown = false;
   const sockets = new Set();
   const socketThreads = new Map();
+  const pendingResumes = new Map();
+
+  function releaseIfUnused(threadId) {
+    if (shuttingDown || appClient.closed || isThreadTrackedByOtherSocket(threadId, null)) {
+      return;
+    }
+    const pending = pendingResumes.get(threadId);
+    if (pending) {
+      pending.release = true;
+      return;
+    }
+    void appClient.request("thread/unsubscribe", { threadId }).catch(() => {});
+  }
 
   function trackSocketThread(socket, threadId) {
     if (!threadId) {
       return;
     }
     if (shuttingDown || socket.destroyed || !sockets.has(socket)) {
-      if (!shuttingDown && !isThreadTrackedByOtherSocket(threadId, socket) && !appClient.closed) {
-        void appClient.request("thread/unsubscribe", { threadId }).catch(() => {});
-      }
+      releaseIfUnused(threadId);
       return;
     }
     let tracked = socketThreads.get(socket);
@@ -122,14 +133,8 @@ async function main() {
       return;
     }
     socketThreads.delete(socket);
-    if (shuttingDown || appClient.closed) {
-      return;
-    }
     for (const threadId of [...tracked].reverse()) {
-      if (isThreadTrackedByOtherSocket(threadId, socket)) {
-        continue;
-      }
-      void appClient.request("thread/unsubscribe", { threadId }).catch(() => {});
+      releaseIfUnused(threadId);
     }
   }
 
@@ -271,6 +276,13 @@ async function main() {
         const isStreaming = STREAMING_METHODS.has(message.method);
         activeRequestSocket = socket;
 
+        // A resume can load a thread before the upstream reply establishes ownership.
+        const resuming = message.method === "thread/resume" && message.params?.threadId;
+        if (resuming) {
+          const pending = pendingResumes.get(resuming) ?? { count: 0, release: false };
+          pending.count += 1;
+          pendingResumes.set(resuming, pending);
+        }
         try {
           const result = await appClient.request(message.method, message.params ?? {});
           if (THREAD_SUBSCRIBING_METHODS.has(message.method) && result?.thread?.id) {
@@ -301,6 +313,15 @@ async function main() {
           }
           if (activeStreamSocket === socket && !isStreaming) {
             activeStreamSocket = null;
+          }
+        } finally {
+          if (resuming) {
+            const pending = pendingResumes.get(resuming);
+            pending.count -= 1;
+            if (pending.count === 0) {
+              pendingResumes.delete(resuming);
+              if (pending.release) releaseIfUnused(resuming);
+            }
           }
         }
       }

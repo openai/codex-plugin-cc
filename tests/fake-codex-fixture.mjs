@@ -366,6 +366,19 @@ rl.on("line", (line) => {
         thread.updatedAt = now();
         markThreadLoaded(state, thread.id);
         saveState(state);
+        if (BEHAVIOR === "hold-resume" || BEHAVIOR === "reject-resume") {
+          fs.writeFileSync(STATE_PATH + ".pending", "");
+          const timer = setInterval(() => {
+            if (!fs.existsSync(STATE_PATH + ".release")) return;
+            clearInterval(timer);
+            if (BEHAVIOR === "reject-resume") {
+              send({ id: message.id, error: { code: -32000, message: "resume failed" } });
+            } else {
+              send({ id: message.id, result: { thread: buildThread(thread) } });
+            }
+          }, 10);
+          break;
+        }
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
         break;
       }
