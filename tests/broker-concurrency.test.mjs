@@ -15,7 +15,7 @@ import {
   teardownBrokerSession,
   waitForBrokerEndpoint
 } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { resolveStateRoot } from "../plugins/codex/scripts/lib/state.mjs";
+import { resolveStateDir, resolveStateRoot } from "../plugins/codex/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SESSION_HOOK = path.join(ROOT, "plugins", "codex", "scripts", "session-lifecycle-hook.mjs");
@@ -380,6 +380,65 @@ test("SessionEnd drains shared broker without killing another client's active tu
   }
 });
 
+test("SessionEnd interrupts only the ending session's running turn using the saved job details", async () => {
+  const workspace = makeTempDir("cxc-ws-end-");
+  const binDir = makeTempDir("cxc-bin-");
+  installFakeCodex(binDir);
+  const env = buildIsolatedEnv(binDir, makeTempDir("cxc-data-"));
+  const stateDir = path.join(resolveStateRoot(env), path.basename(resolveStateDir(workspace)));
+  const jobs = [
+    { id: "ending", status: "running", sessionId: "a" },
+    { id: "finished", status: "completed", sessionId: "a", threadId: "old", turnId: "old" },
+    { id: "other", status: "running", sessionId: "b", threadId: "other", turnId: "other" }
+  ];
+  fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });
+  fs.writeFileSync(path.join(stateDir, "state.json"), JSON.stringify({ jobs }));
+  const turn = { threadId: "active-thread", turnId: "active-turn" };
+  fs.writeFileSync(path.join(stateDir, "jobs", "ending.json"), JSON.stringify({ ...jobs[0], ...turn }));
+
+  const other = await CodexAppServerClient.connect(workspace, { env });
+  try {
+    const hook = run("node", [SESSION_HOOK, "SessionEnd"], {
+      cwd: workspace, env, input: JSON.stringify({ cwd: workspace, session_id: "a" })
+    });
+    assert.equal(hook.status, 0, hook.stderr);
+    const fake = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+    assert.deepEqual(fake.lastInterrupt, turn);
+    assert.equal(fake.appServerStarts, 1);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8")).jobs, [jobs[2]]);
+  } finally {
+    await other.close();
+  }
+});
+
+test("a separate cancel client still reaches the same broker while other clients drain", async () => {
+  const workspace = makeTempDir("cxc-ws-cancel-");
+  const binDir = makeTempDir("cxc-bin-");
+  installFakeCodex(binDir);
+  const env = buildIsolatedEnv(binDir, makeTempDir("cxc-data-"));
+  const active = await CodexAppServerClient.connect(workspace, { env });
+  const session = loadBrokerSession(workspace, env);
+  let cancel;
+  try {
+    const hook = run("node", [SESSION_HOOK, "SessionEnd"], {
+      cwd: workspace, env, input: JSON.stringify({ cwd: workspace, session_id: "a" })
+    });
+    assert.equal(hook.status, 0, hook.stderr);
+    assert.equal(loadBrokerSession(workspace, env)?.endpoint, session.endpoint);
+    cancel = await CodexAppServerClient.connect(workspace, { env, reuseExistingBroker: true });
+    const turn = { threadId: "remaining", turnId: "cancel-me" };
+    await cancel.request("turn/interrupt", turn);
+    const fake = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+    assert.deepEqual(fake.lastInterrupt, turn);
+    assert.equal(fake.appServerStarts, 1);
+  } finally {
+    await cancel?.close();
+    await active.close();
+  }
+  await waitFor(() => !isProcessAlive(session.pid));
+  assert.equal(loadBrokerSession(workspace, env), null);
+});
+
 test("broker exits automatically after idle timeout when no clients are connected", async () => {
   const workspace = makeTempDir("cxc-ws-idle-");
   const binDir = makeTempDir("cxc-bin-");
@@ -396,6 +455,7 @@ test("broker exits automatically after idle timeout when no clients are connecte
   try {
     await waitFor(() => !isProcessAlive(session.pid), { timeoutMs: 5000 });
     assert.equal(await waitForBrokerEndpoint(session.endpoint, 150), false);
+    assert.equal(loadBrokerSession(workspace, env), null);
   } finally {
     teardownBrokerSession(session);
     clearBrokerSession(workspace, env);

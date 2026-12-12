@@ -44,7 +44,7 @@ export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000) {
 }
 
 export async function sendBrokerShutdown(endpoint) {
-  await new Promise((resolve) => {
+  return new Promise((resolve) => {
     const socket = connectToEndpoint(endpoint);
     socket.setEncoding("utf8");
     socket.on("connect", () => {
@@ -52,10 +52,10 @@ export async function sendBrokerShutdown(endpoint) {
     });
     socket.on("data", () => {
       socket.end();
-      resolve();
+      resolve(true);
     });
-    socket.on("error", resolve);
-    socket.on("close", resolve);
+    socket.on("error", () => resolve(false));
+    socket.on("close", () => resolve(false));
   });
 }
 

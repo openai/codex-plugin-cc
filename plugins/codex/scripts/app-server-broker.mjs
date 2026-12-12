@@ -8,6 +8,7 @@ import process from "node:process";
 import { parseArgs } from "./lib/args.mjs";
 import { CodexAppServerClient } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
+import { clearBrokerSession, loadBrokerSession, teardownBrokerSession } from "./lib/broker-lifecycle.mjs";
 
 const IDLE_TIMEOUT_ENV = "CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS";
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
@@ -214,12 +215,22 @@ async function main() {
     }
     shutdownPromise = (async () => {
       clearIdleTimer();
+      // Retire only our registration, before a replacement can see a closed listener.
+      const registered = loadBrokerSession(cwd);
+      const session = registered?.endpoint === endpoint && registered.pid === process.pid ? registered : null;
+      if (session) {
+        clearBrokerSession(cwd);
+      }
       for (const socket of sockets) {
         socket.end();
       }
       await appClient.close().catch(() => {});
       if (server.listening) {
         await new Promise((resolve) => server.close(resolve));
+      }
+      if (session) {
+        teardownBrokerSession(session);
+        return;
       }
       if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
         try {
@@ -266,9 +277,8 @@ async function main() {
 
     draining = true;
     clearIdleTimer();
-    if (server.listening) {
-      server.close();
-    }
+    // Cancellation uses a separate connection to the same app-server.
+    // Keep the listener and its registration until the last client leaves.
     requesterSocket.end();
   }
 

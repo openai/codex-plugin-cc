@@ -5,6 +5,8 @@ import process from "node:process";
 
 import { terminateProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
+import { interruptAppServerTurn } from "./lib/codex.mjs";
+import { readStoredJob } from "./lib/job-control.mjs";
 import {
   clearBrokerSession,
   LOG_FILE_ENV,
@@ -39,7 +41,7 @@ function appendEnvVar(name, value) {
   fs.appendFileSync(process.env.CLAUDE_ENV_FILE, `export ${name}=${shellEscape(value)}\n`, "utf8");
 }
 
-function cleanupSessionJobs(cwd, sessionId) {
+async function cleanupSessionJobs(cwd, sessionId, brokerEndpoint) {
   if (!cwd || !sessionId) {
     return;
   }
@@ -61,6 +63,17 @@ function cleanupSessionJobs(cwd, sessionId) {
     if (!stillRunning) {
       continue;
     }
+    if (brokerEndpoint) {
+      try {
+        const saved = readStoredJob(workspaceRoot, job.id);
+        await interruptAppServerTurn(cwd, {
+          threadId: saved?.threadId ?? job.threadId,
+          turnId: saved?.turnId ?? job.turnId
+        });
+      } catch {
+        // Still stop the worker if the saved job or broker is unavailable.
+      }
+    }
     try {
       terminateProcessTree(job.pid ?? Number.NaN);
     } catch {
@@ -68,9 +81,10 @@ function cleanupSessionJobs(cwd, sessionId) {
     }
   }
 
+  const latest = loadState(workspaceRoot);
   saveState(workspaceRoot, {
-    ...state,
-    jobs: state.jobs.filter((job) => job.sessionId !== sessionId)
+    ...latest,
+    jobs: latest.jobs.filter((job) => job.sessionId !== sessionId)
   });
 }
 
@@ -97,10 +111,11 @@ async function handleSessionEnd(input) {
   const sessionDir = brokerSession?.sessionDir ?? null;
   const pid = brokerSession?.pid ?? null;
 
-  cleanupSessionJobs(cwd, input.session_id || process.env[SESSION_ID_ENV]);
+  await cleanupSessionJobs(cwd, input.session_id || process.env[SESSION_ID_ENV], brokerEndpoint);
 
-  if (brokerEndpoint) {
-    await sendBrokerShutdown(brokerEndpoint);
+  // A live shared broker owns its registration and may still be serving other clients.
+  if (!brokerEndpoint || (await sendBrokerShutdown(brokerEndpoint))) {
+    return;
   }
 
   teardownBrokerSession({
@@ -110,7 +125,9 @@ async function handleSessionEnd(input) {
     sessionDir,
     pid
   });
-  clearBrokerSession(cwd);
+  if (loadBrokerSession(cwd)?.endpoint === brokerEndpoint) {
+    clearBrokerSession(cwd);
+  }
 }
 
 async function main() {
