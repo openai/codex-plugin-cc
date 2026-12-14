@@ -6,6 +6,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import { brokerMatchesCli } from "./lib/broker-lifecycle.mjs";
 import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
 import {
     buildPersistentTaskThreadName,
@@ -187,7 +188,14 @@ async function buildSetupReport(cwd, actionsTaken = []) {
   const authStatus = await getCodexAuthStatus(cwd);
   const config = getConfig(workspaceRoot);
 
+  const sessionRuntime = getSessionRuntimeStatus(process.env, workspaceRoot);
   const nextSteps = [];
+  if (sessionRuntime.endpoint && !brokerMatchesCli(workspaceRoot, sessionRuntime.endpoint)) {
+    sessionRuntime.stale = true;
+    sessionRuntime.label = "stale or unverified shared session";
+    sessionRuntime.detail = "The shared broker does not match the current Codex CLI or lacks runtime metadata.";
+    nextSteps.push("New work will use the current CLI. End the old session after active jobs finish.");
+  }
   if (!codexStatus.available) {
     nextSteps.push("Install Codex with `npm install -g @openai/codex`.");
   }
@@ -205,7 +213,7 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     npm: npmStatus,
     codex: codexStatus,
     auth: authStatus,
-    sessionRuntime: getSessionRuntimeStatus(process.env, workspaceRoot),
+    sessionRuntime,
     reviewGateEnabled: Boolean(config.stopReviewGate),
     actionsTaken,
     nextSteps

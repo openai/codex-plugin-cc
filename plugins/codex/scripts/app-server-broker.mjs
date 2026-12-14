@@ -103,8 +103,9 @@ async function main() {
     for (const socket of sockets) {
       socket.end();
     }
+    const closed = new Promise((resolve) => server.close(resolve));
     await appClient.close().catch(() => {});
-    await new Promise((resolve) => server.close(resolve));
+    await closed;
     if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
       fs.unlinkSync(listenTarget.path);
     }
@@ -154,6 +155,17 @@ async function main() {
         }
 
         if (message.method === "initialized" && message.id === undefined) {
+          continue;
+        }
+
+        if (message.id !== undefined && message.method === "broker/shutdownIfIdle") {
+          // Check and stop accepting connections in the same event-loop turn.
+          const stopping = sockets.size === 1 && !activeRequestSocket && !activeStreamSocket;
+          send(socket, { id: message.id, result: { stopping } });
+          if (stopping) {
+            await shutdown(server);
+            process.exit(0);
+          }
           continue;
         }
 

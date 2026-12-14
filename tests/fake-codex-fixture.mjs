@@ -249,7 +249,7 @@ function taskPayload(prompt, resume) {
 
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
-  console.log("codex-cli test");
+  console.log("codex-cli " + (process.env.FAKE_CODEX_VERSION || "test"));
   process.exit(0);
 }
 if (args[0] === "app-server" && args[1] === "--help") {
