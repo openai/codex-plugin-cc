@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { ensureBrokerSession, loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1768,6 +1768,13 @@ test("cancel sends turn interrupt to the shared app-server before killing a brok
     return null;
   }, { timeoutMs: 15000 });
 
+  // An upgrade must not disconnect the active turn or redirect its interrupt.
+  const original = loadBrokerSession(repo);
+  env.FAKE_CODEX_VERSION = "upgraded";
+  const upgraded = await ensureBrokerSession(repo, { env });
+  assert.equal(upgraded, null);
+  assert.deepEqual(loadBrokerSession(repo), original);
+
   const cancelResult = run("node", [SCRIPT, "cancel", jobId, "--json"], {
     cwd: repo,
     env
@@ -2114,6 +2121,65 @@ test("stop hook runs the actual task when auth status looks stale", () => {
   const payload = JSON.parse(allowed.stdout);
   assert.equal(payload.decision, "block");
   assert.match(payload.reason, /Missing empty-state guard/i);
+});
+
+test("tasks replace idle brokers when the Codex version or executable changes", (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  const env = buildEnv(binDir);
+  const task = () => {
+    const result = run("node", [SCRIPT, "task", "--fresh", "hello"], { cwd: repo, env });
+    assert.equal(result.status, 0, result.stderr);
+    return loadBrokerSession(repo);
+  };
+  t.after(() => run("node", [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: "{}" }));
+
+  const original = task();
+  env.FAKE_CODEX_VERSION = "upgraded";
+  const setup = run("node", [SCRIPT, "setup", "--json"], { cwd: repo, env });
+  assert.equal(setup.status, 0, setup.stderr);
+  assert.equal(JSON.parse(setup.stdout).sessionRuntime.stale, true);
+  assert.deepEqual(loadBrokerSession(repo), original);
+
+  const upgraded = task();
+  assert.notEqual(upgraded.endpoint, original.endpoint);
+  assert.equal(task().endpoint, upgraded.endpoint);
+
+  const otherBin = makeTempDir();
+  installFakeCodex(otherBin);
+  env.PATH = buildEnv(otherBin).PATH;
+  assert.notEqual(task().endpoint, upgraded.endpoint);
+});
+
+test("pinned and legacy brokers cannot silently select an outdated CLI", (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  const env = buildEnv(binDir);
+  const task = () => {
+    const result = run("node", [SCRIPT, "task", "--fresh", "hello"], { cwd: repo, env });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8")).appServerStarts;
+  };
+  t.after(() => run("node", [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input: "{}" }));
+
+  assert.equal(task(), 1);
+  const original = loadBrokerSession(repo);
+  env.CODEX_COMPANION_APP_SERVER_ENDPOINT = original.endpoint;
+  assert.equal(task(), 1);
+  env.FAKE_CODEX_VERSION = "upgraded";
+  assert.equal(task(), 2);
+  assert.deepEqual(loadBrokerSession(repo), original);
+
+  delete env.CODEX_COMPANION_APP_SERVER_ENDPOINT;
+  delete env.FAKE_CODEX_VERSION;
+  const { codex, ...legacy } = original;
+  saveBrokerSession(repo, legacy);
+  assert.equal(task(), 3);
+  assert.deepEqual(loadBrokerSession(repo), legacy);
 });
 
 test("commands lazily start and reuse one shared app-server after first use", async () => {

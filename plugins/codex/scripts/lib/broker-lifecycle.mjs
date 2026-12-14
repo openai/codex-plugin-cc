@@ -6,6 +6,7 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
+import { binaryAvailable } from "./process.mjs";
 import { resolveStateDir } from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
@@ -40,19 +41,32 @@ export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000) {
   return false;
 }
 
-export async function sendBrokerShutdown(endpoint) {
-  await new Promise((resolve) => {
+export async function sendBrokerShutdown(endpoint, { onlyIfIdle = false } = {}) {
+  return new Promise((resolve) => {
     const socket = connectToEndpoint(endpoint);
+    const method = onlyIfIdle ? "broker/shutdownIfIdle" : "broker/shutdown";
+    const timer = setTimeout(() => socket.destroy(), 1500);
+    let buffer = "";
     socket.setEncoding("utf8");
     socket.on("connect", () => {
-      socket.write(`${JSON.stringify({ id: 1, method: "broker/shutdown", params: {} })}\n`);
+      socket.write(`${JSON.stringify({ id: 1, method, params: {} })}\n`);
     });
-    socket.on("data", () => {
-      socket.end();
-      resolve();
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      if (!buffer.includes("\n")) return;
+      try {
+        const response = JSON.parse(buffer.split("\n", 1)[0]);
+        resolve(response.id === 1 && response.result?.stopping === true);
+      } catch {
+        resolve(false);
+      }
+      socket.destroy();
     });
-    socket.on("error", resolve);
-    socket.on("close", resolve);
+    socket.on("error", () => resolve(false));
+    socket.on("close", () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
   });
 }
 
@@ -110,12 +124,54 @@ async function isBrokerEndpointReady(endpoint) {
   }
 }
 
+function codexIdentity(cwd, env) {
+  const version = binaryAvailable("codex", ["--version"], { cwd, env });
+  if (!version.available) return null;
+
+  const windows = process.platform === "win32";
+  const dirs = (env.PATH ?? env.Path ?? "").split(path.delimiter);
+  const extensions = windows ? (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";") : [""];
+  if (windows) dirs.unshift(cwd);
+  for (const dir of dirs) {
+    for (const ext of extensions) {
+      const candidate = path.resolve(cwd, dir, `codex${ext}`);
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        if (fs.statSync(candidate).isFile()) {
+          return { path: fs.realpathSync.native(candidate), version: version.detail };
+        }
+      } catch {
+        // Keep looking for an executable on PATH.
+      }
+    }
+  }
+  return null;
+}
+
+function matchesRuntime(session, current) {
+  return Boolean(current && session?.codex?.path === current.path && session.codex.version === current.version);
+}
+
+export function brokerMatchesCli(cwd, endpoint, env = process.env) {
+  const session = loadBrokerSession(cwd);
+  return session?.endpoint === endpoint && matchesRuntime(session, codexIdentity(cwd, env));
+}
+
 export async function ensureBrokerSession(cwd, options = {}) {
+  const env = options.env ?? process.env;
+  const codex = codexIdentity(cwd, env);
   const existing = loadBrokerSession(cwd);
   if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
-    return existing;
+    if (matchesRuntime(existing, codex)) return existing;
+
+    // Legacy brokers cannot atomically check for other clients. Leave them
+    // available for interrupts and use direct startup until session end.
+    if (!codex || !existing.codex || !(await sendBrokerShutdown(existing.endpoint, { onlyIfIdle: true }))) {
+      return null;
+    }
   }
 
+  if (existing && loadBrokerSession(cwd)?.endpoint !== existing.endpoint) return null;
   if (existing) {
     teardownBrokerSession({
       endpoint: existing.endpoint ?? null,
@@ -143,7 +199,7 @@ export async function ensureBrokerSession(cwd, options = {}) {
     endpoint,
     pidFile,
     logFile,
-    env: options.env ?? process.env
+    env
   });
 
   const ready = await waitForBrokerEndpoint(endpoint, options.timeoutMs ?? 2000);
@@ -160,6 +216,7 @@ export async function ensureBrokerSession(cwd, options = {}) {
   }
 
   const session = {
+    codex,
     endpoint,
     pidFile,
     logFile,
