@@ -973,7 +973,8 @@ async function handleCancel(argv) {
   const threadId = existing.threadId ?? job.threadId ?? null;
   const turnId = existing.turnId ?? job.turnId ?? null;
 
-  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
+  const brokerEndpoint = existing.brokerEndpoint !== undefined ? existing.brokerEndpoint : job.brokerEndpoint;
+  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId, brokerEndpoint });
   if (interrupt.attempted) {
     appendLogLine(
       job.logFile,

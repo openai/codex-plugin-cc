@@ -5,11 +5,13 @@ import process from "node:process";
 
 import { terminateProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
+import { readStoredJob } from "./lib/job-control.mjs";
 import {
   clearBrokerSession,
   LOG_FILE_ENV,
   loadBrokerSession,
   PID_FILE_ENV,
+  sendBrokerInterrupt,
   sendBrokerShutdown,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
@@ -39,7 +41,7 @@ function appendEnvVar(name, value) {
   fs.appendFileSync(process.env.CLAUDE_ENV_FILE, `export ${name}=${shellEscape(value)}\n`, "utf8");
 }
 
-function cleanupSessionJobs(cwd, sessionId) {
+async function cleanupSessionJobs(cwd, sessionId, brokerEndpoint) {
   if (!cwd || !sessionId) {
     return;
   }
@@ -56,21 +58,31 @@ function cleanupSessionJobs(cwd, sessionId) {
     return;
   }
 
-  for (const job of removedJobs) {
-    const stillRunning = job.status === "queued" || job.status === "running";
-    if (!stillRunning) {
-      continue;
+  const running = removedJobs.filter((job) => job.status === "queued" || job.status === "running");
+  await Promise.all(running.map(async (job) => {
+    try {
+      const saved = readStoredJob(workspaceRoot, job.id);
+      const threadId = saved?.threadId ?? job.threadId;
+      const turnId = saved?.turnId ?? job.turnId;
+      const owner = saved?.brokerEndpoint !== undefined ? saved.brokerEndpoint : job.brokerEndpoint;
+      const endpoint = owner === undefined ? brokerEndpoint : owner;
+      if (endpoint && threadId && turnId) {
+        await sendBrokerInterrupt(endpoint, threadId, turnId);
+      }
+    } catch {
+      // Still stop the worker if the saved job or broker is unavailable.
     }
     try {
       terminateProcessTree(job.pid ?? Number.NaN);
     } catch {
       // Ignore teardown failures during session shutdown.
     }
-  }
+  }));
 
+  const latest = loadState(workspaceRoot);
   saveState(workspaceRoot, {
-    ...state,
-    jobs: state.jobs.filter((job) => job.sessionId !== sessionId)
+    ...latest,
+    jobs: latest.jobs.filter((job) => job.sessionId !== sessionId)
   });
 }
 
@@ -97,20 +109,23 @@ async function handleSessionEnd(input) {
   const sessionDir = brokerSession?.sessionDir ?? null;
   const pid = brokerSession?.pid ?? null;
 
-  if (brokerEndpoint) {
-    await sendBrokerShutdown(brokerEndpoint);
+  await cleanupSessionJobs(cwd, input.session_id || process.env[SESSION_ID_ENV], brokerEndpoint);
+
+  // A live shared broker owns its registration and may still be serving other clients.
+  if (!brokerEndpoint || (await sendBrokerShutdown(brokerEndpoint))) {
+    return;
   }
 
-  cleanupSessionJobs(cwd, input.session_id || process.env[SESSION_ID_ENV]);
   teardownBrokerSession({
     endpoint: brokerEndpoint,
     pidFile,
     logFile,
     sessionDir,
-    pid,
-    killProcess: terminateProcessTree
+    pid
   });
-  clearBrokerSession(cwd);
+  if (loadBrokerSession(cwd)?.endpoint === brokerEndpoint) {
+    clearBrokerSession(cwd);
+  }
 }
 
 async function main() {
