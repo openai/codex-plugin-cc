@@ -110,6 +110,8 @@ async function main() {
   const appClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
   const sockets = new Set();
   const threadOwners = new Map();
+  // A start reply can arrive before the worker sees turn/started.
+  const activeTurns = new Map();
   const socketThreads = new Map();
   let draining = false;
   let idleTimer = null;
@@ -144,7 +146,13 @@ async function main() {
     if (owned) {
       for (const threadId of owned) {
         if (threadOwners.get(threadId) === socket) {
-          threadOwners.delete(threadId);
+          // Keep a tombstone so late descendants never become broadcasts.
+          threadOwners.set(threadId, null);
+          const turnId = activeTurns.get(threadId);
+          if (turnId) {
+            activeTurns.delete(threadId);
+            void appClient.request("turn/interrupt", { threadId, turnId }).catch(() => {});
+          }
         }
       }
       socketThreads.delete(socket);
@@ -166,16 +174,22 @@ async function main() {
     }
   }
 
+  function inheritThread(threadId, parentThreadId) {
+    const parent = threadOwners.get(parentThreadId);
+    if (parent && sockets.has(parent) && !parent.destroyed) {
+      claimThread(threadId, parent);
+    } else if (threadOwners.has(parentThreadId) && !threadOwners.has(threadId)) {
+      threadOwners.set(threadId, null);
+    }
+  }
+
   function routeNotification(message) {
     if (message.method === "thread/started") {
       const thread = message.params?.thread;
       const threadId = typeof thread?.id === "string" ? thread.id : null;
       const parentThreadId = extractParentThreadId(thread);
       if (threadId && parentThreadId) {
-        const parentOwner = threadOwners.get(parentThreadId);
-        if (parentOwner) {
-          claimThread(threadId, parentOwner);
-        }
+        inheritThread(threadId, parentThreadId);
       }
     } else if (message.method === "item/started" || message.method === "item/completed") {
       const item = message.params?.item;
@@ -184,11 +198,10 @@ async function main() {
           (typeof message.params?.threadId === "string" && message.params.threadId) ||
           (typeof item.senderThreadId === "string" && item.senderThreadId) ||
           null;
-        const parentOwner = parentThreadId ? threadOwners.get(parentThreadId) : null;
-        if (parentOwner) {
+        if (parentThreadId) {
           for (const receiverThreadId of item.receiverThreadIds) {
             if (typeof receiverThreadId === "string" && receiverThreadId) {
-              claimThread(receiverThreadId, parentOwner);
+              inheritThread(receiverThreadId, parentThreadId);
             }
           }
         }
@@ -197,11 +210,14 @@ async function main() {
 
     const threadId = extractNotificationThreadId(message);
     if (threadId) {
+      if (message.method === "turn/completed" && activeTurns.get(threadId) === message.params.turn?.id) {
+        activeTurns.delete(threadId);
+      }
       const owner = threadOwners.get(threadId);
       if (owner && sockets.has(owner) && !owner.destroyed) {
         send(owner, message);
-        return;
       }
+      if (threadOwners.has(threadId)) return;
     }
 
     for (const socket of sockets) {
@@ -312,6 +328,9 @@ async function main() {
 
     try {
       const result = await appClient.request(message.method, params);
+      if (message.method === "turn/interrupt" && activeTurns.get(params.threadId) === params.turnId) {
+        activeTurns.delete(params.threadId);
+      }
       if (socket.destroyed || socket.readableEnded || !sockets.has(socket)) {
         // The worker exited before it could persist the turn ID for SessionEnd.
         // Other clients may still need the shared app-server.
@@ -319,12 +338,19 @@ async function main() {
           const threadId = message.method === "review/start" ? result?.reviewThreadId || params.threadId : params.threadId;
           const turnId = result?.turn?.id;
           if (threadId && turnId) {
+            if (!threadOwners.has(threadId)) threadOwners.set(threadId, null);
             await appClient.request("turn/interrupt", { threadId, turnId });
           }
         }
         return;
       }
       claimResponseThreads(message.method, result, socket);
+      if (message.method === "turn/start" || message.method === "review/start") {
+        const threadId = result?.reviewThreadId || params.threadId;
+        if (threadId && result?.turn?.id && result.turn.status === "inProgress") {
+          activeTurns.set(threadId, result.turn.id);
+        }
+      }
       send(socket, { id: message.id, result });
     } catch (error) {
       send(socket, {

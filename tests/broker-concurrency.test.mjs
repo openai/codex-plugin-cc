@@ -88,6 +88,22 @@ rl.on("line", (line) => {
   const message = JSON.parse(line);
   const state = loadState();
 
+  if (process.env.FAKE_REPLY_ONLY) {
+    if (message.method === "turn/start" || message.method === "review/start") {
+      const result = { turn: { id: "orphan", status: "inProgress" } };
+      if (message.method === "review/start") result.reviewThreadId = "review-thread";
+      send({ id: message.id, result });
+      return;
+    }
+    if (message.method === "turn/interrupt") {
+      send({ id: message.id, result: {} });
+      send({ method: "thread/started", params: { thread: { id: "child", parentThreadId: message.params.threadId } } });
+      send({ method: "item/completed", params: { threadId: "child", item: { type: "reasoning" } } });
+      send({ method: "fake/cancelled", params: { target: message.params } });
+      return;
+    }
+  }
+
   if (process.env.FAKE_DEFER_START && (message.method === "turn/start" || message.method === "review/start")) {
     const result = { turn: { id: "late-turn", status: "inProgress" } };
     if (message.method === "review/start") {
@@ -391,6 +407,32 @@ test("coalesced detached review notifications reach only the requesting client",
 });
 
 for (const method of ["turn/start", "review/start"]) {
+  test(`disconnect after ${method} reply interrupts the turn and isolates late child events`, async () => {
+    const binDir = makeTempDir("cxc-bin-");
+    installConcurrentFakeCodex(binDir);
+    const env = buildIsolatedEnv(binDir, makeTempDir("cxc-data-"), { FAKE_REPLY_ONLY: "1" });
+    const workspace = makeTempDir();
+    const other = await CodexAppServerClient.connect(workspace, { env });
+    const worker = await CodexAppServerClient.connect(makeTempDir(), { env });
+    const events = [];
+    other.setNotificationHandler((event) => events.push(event));
+    try {
+      const { thread } = await worker.request("thread/start", {});
+      const result = await worker.request(method, { threadId: thread.id });
+      await worker.close();
+      await waitFor(() => events.some((event) => event.method === "fake/cancelled"));
+      assert.deepEqual(events.map((event) => event.method), ["fake/cancelled"]);
+      assert.deepEqual(events[0].params.target, {
+        threadId: result.reviewThreadId || thread.id,
+        turnId: result.turn.id
+      });
+    } finally {
+      await worker.close();
+      await other.close();
+      await sendBrokerShutdown(loadBrokerSession(workspace, env).endpoint);
+    }
+  });
+
   test(`a draining broker interrupts an abandoned ${method} when its response arrives`, async () => {
     const binDir = makeTempDir("cxc-bin-");
     installConcurrentFakeCodex(binDir);
