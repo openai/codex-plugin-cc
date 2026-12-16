@@ -32,11 +32,132 @@ function shellEscape(value) {
   return `'${String(value).replace(/'/g, `'\"'\"'`)}'`;
 }
 
-function appendEnvVar(name, value) {
-  if (!process.env.CLAUDE_ENV_FILE || value == null || value === "") {
+// SessionStart runs on every start and every resume, and the env file is not
+// reset between them. Appending one export per event grew the file by a few
+// hundred bytes each time until shells could no longer source it. Instead the
+// companion's exports live in one delimited block that is rewritten in place,
+// and any exact-format line an older build appended is dropped on the way. All
+// other lines are kept as found, so other plugins can share the same file.
+const ENV_BLOCK_BEGIN = "# >>> codex companion session env";
+const ENV_BLOCK_END = "# <<< codex companion session env";
+
+function fileStamp(file) {
+  try {
+    const stats = fs.statSync(file, { bigint: true });
+    return `${stats.size}:${stats.mtimeNs}`;
+  } catch {
+    return "none";
+  }
+}
+
+function readEnvFile(file) {
+  try {
+    return { text: fs.readFileSync(file, "utf8"), stamp: fileStamp(file) };
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      return { text: "", stamp: "none" };
+    }
+    // Anything else (permissions, a directory) means leave the file alone.
+    return { text: null, stamp: null };
+  }
+}
+
+function stripOwnedLines(text, names) {
+  const owned = names.map((name) => new RegExp(`^export ${name}='.*'$`));
+  const kept = [];
+  let inBlock = false;
+  let held = [];
+
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed === ENV_BLOCK_BEGIN) {
+      if (inBlock) {
+        // A second opener before an end line means the earlier block was cut
+        // short. Keep what sat under it instead of dropping it.
+        kept.push(...held);
+      }
+      inBlock = true;
+      held = [];
+      continue;
+    }
+    if (trimmed === ENV_BLOCK_END) {
+      inBlock = false;
+      held = [];
+      continue;
+    }
+    if (inBlock) {
+      held.push(line);
+      continue;
+    }
+    if (owned.some((pattern) => pattern.test(trimmed))) {
+      continue;
+    }
+    kept.push(line);
+  }
+
+  if (inBlock) {
+    // An opener with no end line is a half-written block. Keep what sits under
+    // it rather than delete lines that follow it.
+    kept.push(...held);
+  }
+
+  while (kept.length > 0 && kept[kept.length - 1].trim() === "") {
+    kept.pop();
+  }
+  return kept;
+}
+
+function writeEnvVars(pairs) {
+  const file = process.env.CLAUDE_ENV_FILE;
+  if (!file) {
     return;
   }
-  fs.appendFileSync(process.env.CLAUDE_ENV_FILE, `export ${name}=${shellEscape(value)}\n`, "utf8");
+  const wanted = pairs.filter(([, value]) => value != null && value !== "");
+  if (wanted.length === 0) {
+    return;
+  }
+  const names = wanted.map(([name]) => name);
+  const block = [
+    ENV_BLOCK_BEGIN,
+    ...wanted.map(([name, value]) => `export ${name}=${shellEscape(value)}`),
+    ENV_BLOCK_END
+  ];
+  const payload = `${block.join("\n")}\n`;
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const current = readEnvFile(file);
+    if (current.text === null) {
+      return;
+    }
+    const text = `${[...stripOwnedLines(current.text, names), ...block].join("\n")}\n`;
+    // Another hook may have written between the read and the replace; start
+    // over rather than clobber its line.
+    if (fileStamp(file) !== current.stamp) {
+      continue;
+    }
+    const tmp = `${file}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(tmp, text, "utf8");
+      fs.renameSync(tmp, file);
+      return;
+    } catch {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // Ignore: the env file is what matters.
+      }
+    }
+  }
+
+  // Could not publish a rewrite after three tries. Appending is the old
+  // behaviour: a little growth beats a missing value the companion needs.
+  try {
+    const tail = readEnvFile(file);
+    const separator = tail.text && !tail.text.endsWith("\n") ? "\n" : "";
+    fs.appendFileSync(file, separator + payload, "utf8");
+  } catch {
+    // Nothing left to try; the companion reports a missing export itself.
+  }
 }
 
 function cleanupSessionJobs(cwd, sessionId) {
@@ -75,9 +196,11 @@ function cleanupSessionJobs(cwd, sessionId) {
 }
 
 function handleSessionStart(input) {
-  appendEnvVar(SESSION_ID_ENV, input.session_id);
-  appendEnvVar(TRANSCRIPT_PATH_ENV, input.transcript_path);
-  appendEnvVar(PLUGIN_DATA_ENV, process.env[PLUGIN_DATA_ENV]);
+  writeEnvVars([
+    [SESSION_ID_ENV, input.session_id],
+    [TRANSCRIPT_PATH_ENV, input.transcript_path],
+    [PLUGIN_DATA_ENV, process.env[PLUGIN_DATA_ENV]]
+  ]);
 }
 
 async function handleSessionEnd(input) {
