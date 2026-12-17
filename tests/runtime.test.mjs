@@ -2094,6 +2094,10 @@ test("stop hook runs a stop-time review task and blocks on findings when the rev
   assert.match(fakeState.lastTurnStart.prompt, /<compact_output_contract>/i);
   assert.match(fakeState.lastTurnStart.prompt, /Only review the work from the previous Claude turn/i);
   assert.match(fakeState.lastTurnStart.prompt, /I completed the refactor and updated the retry logic\./);
+  const reviewThread = fakeState.threads.find((thread) => thread.id === fakeState.lastTurnStart.threadId);
+  assert.equal(reviewThread?.ephemeral, true, "the stop review must not persist a thread");
+  assert.equal(fakeState.threads.filter((thread) => !thread.ephemeral).length, 1,
+    "only the explicit task remains persistent");
 
   const status = run("node", [SCRIPT, "status"], {
     cwd: repo,
@@ -2104,6 +2108,15 @@ test("stop hook runs a stop-time review task and blocks on findings when the rev
   });
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /Codex Stop Gate Review/);
+  assert.doesNotMatch(status.stdout, /codex resume/);
+
+  const result = run("node", [SCRIPT, "result"], {
+    cwd: repo,
+    env: { ...buildEnv(binDir), CODEX_COMPANION_SESSION_ID: "sess-stop-review" }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Missing empty-state guard/);
+  assert.doesNotMatch(result.stdout, /codex resume/);
 });
 
 test("stop hook logs running tasks to stderr without blocking when the review gate is disabled", () => {
