@@ -287,9 +287,9 @@ Check out the Codex docs for more [configuration options](https://developers.ope
 
 ### Moving The Work Over To Codex
 
-Delegated tasks and any [stop gate](#what-does-the-review-gate-do) run can also be directly resumed inside Codex by running `codex resume` either with the specific session ID you received from running `/codex:result` or `/codex:status` or by selecting it from the list.
+Persistent delegated tasks can be resumed in Codex with `codex resume`. Use the session ID shown by `/codex:result` or `/codex:status`, or select the session from the list.
 
-This way you can review the Codex work or continue the work there.
+Automatic [stop-gate reviews](#enabling-review-gate) run in ephemeral threads. Their findings remain available through `/codex:result` in Claude Code.
 
 ## FAQ
 
