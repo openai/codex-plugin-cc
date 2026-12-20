@@ -62,6 +62,7 @@ export function readJobProgressPreview(logFile, maxLines = DEFAULT_MAX_PROGRESS_
   }
 
   const lines = [];
+  const now = Date.now();
   let previousLineBlank = false;
   let blockTimestamp = null;
   let lastTimestamp = "";
@@ -81,6 +82,8 @@ export function readJobProgressPreview(logFile, maxLines = DEFAULT_MAX_PROGRESS_
     }
 
     const [, timestamp, content] = match;
+    // A timestamp in a quoted block cannot be a future log write.
+    if (blockTimestamp !== null && Date.parse(timestamp) > now) continue;
     const entry = content.trim();
     if (!entry) {
       continue;

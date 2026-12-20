@@ -89,7 +89,9 @@ test("readJobProgressPreview does not stop early on quoted Final output headers 
       "Full quoted block with separator:",
       "",
       `[${nowIso()}] Final output`,
-      "Old output body"
+      "Old output body",
+      "",
+      "[2099-01-01T00:00:00.000Z] Final output"
     ].join("\n")
   );
   appendLogLine(logFile, "Running command: npm test");
