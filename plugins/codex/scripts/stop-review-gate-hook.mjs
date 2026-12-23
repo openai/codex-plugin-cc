@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { getCodexAvailability } from "./lib/codex.mjs";
+import { getCodexAuthStatus, getCodexAvailability } from "./lib/codex.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import { getConfig, listJobs } from "./lib/state.mjs";
 import { sortJobsNewestFirst } from "./lib/job-control.mjs";
@@ -56,14 +56,20 @@ function buildStopReviewPrompt(input = {}) {
   });
 }
 
-function buildSetupNote(cwd) {
+async function buildSetupNote(cwd) {
   const availability = getCodexAvailability(cwd);
-  if (availability.available) {
-    return null;
+  if (!availability.available) {
+    const detail = availability.detail ? ` ${availability.detail}.` : "";
+    return `Codex is not set up for the review gate.${detail} Run /codex:setup or /codex:setup --disable-review-gate.`;
   }
 
-  const detail = availability.detail ? ` ${availability.detail}.` : "";
-  return `Codex is not set up for the review gate.${detail} Run /codex:setup.`;
+  const authStatus = await getCodexAuthStatus(cwd);
+  if (!authStatus.loggedIn && authStatus.requiresOpenaiAuth !== false) {
+    const detail = authStatus.detail ? ` ${authStatus.detail}.` : "";
+    return `Codex review gate is enabled, but Codex is not logged in.${detail} Run !codex login or /codex:setup --disable-review-gate.`;
+  }
+
+  return null;
 }
 
 function parseStopReviewOutput(rawOutput) {
@@ -139,7 +145,7 @@ function runStopReview(cwd, input = {}) {
   }
 }
 
-function main() {
+async function main() {
   const input = readHookInput();
   const cwd = input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   const workspaceRoot = resolveWorkspaceRoot(cwd);
@@ -156,7 +162,7 @@ function main() {
     return;
   }
 
-  const setupNote = buildSetupNote(cwd);
+  const setupNote = await buildSetupNote(cwd);
   if (setupNote) {
     logNote(setupNote);
     logNote(runningTaskNote);
@@ -175,10 +181,8 @@ function main() {
   logNote(runningTaskNote);
 }
 
-try {
-  main();
-} catch (error) {
+main().catch((error) => {
   const message = error instanceof Error ? error.message : String(error);
   process.stderr.write(`${message}\n`);
   process.exitCode = 1;
-}
+});
