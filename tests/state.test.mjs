@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -102,4 +103,26 @@ test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", 
       .flatMap((jobId) => [`${jobId}.json`, `${jobId}.log`])
       .sort()
   );
+});
+
+test("SessionStart hook writes CLAUDE_ENV_FILE exports idempotently across repeated invocations", () => {
+  const dir = makeTempDir();
+  const envFile = path.join(dir, "claude.env");
+  const hookPath = path.resolve("plugins/codex/scripts/session-lifecycle-hook.mjs");
+  const payload = JSON.stringify({
+    session_id: "sess-123",
+    transcript_path: path.join(dir, "transcript.jsonl")
+  });
+  const env = {
+    ...process.env,
+    CLAUDE_ENV_FILE: envFile,
+    CLAUDE_PLUGIN_DATA: dir
+  };
+
+  execFileSync(process.execPath, [hookPath, "SessionStart"], { input: payload, env });
+  execFileSync(process.execPath, [hookPath, "SessionStart"], { input: payload, env });
+
+  const lines = fs.readFileSync(envFile, "utf8").trim().split(/\r?\n/);
+  assert.equal(lines.length, 3);
+  assert.equal(new Set(lines).size, 3);
 });
