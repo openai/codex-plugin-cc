@@ -399,6 +399,9 @@ rl.on("line", (line) => {
         const wasSubscribed = subscriptions.includes(message.params.threadId);
         const wasLoaded = state.threads.some((thread) => thread.id === message.params.threadId);
         state.unsubscribeRequests = [...(state.unsubscribeRequests || []), message.params.threadId];
+        if (BEHAVIOR === "interruptible-slow-task" || BEHAVIOR === "start-delayed-interruptible" || BEHAVIOR === "start-hangs-after-started") {
+          state.requestOrder = [...(state.requestOrder || []), "unsubscribe:" + message.params.threadId];
+        }
         if (BEHAVIOR === "resume-fails-unsubscribe-hangs") {
           saveState(state);
           break;
@@ -550,6 +553,22 @@ rl.on("line", (line) => {
 	          prompt
 	        };
 	        saveState(state);
+        if ((BEHAVIOR === "start-hangs" || BEHAVIOR === "start-hangs-after-started") && !state.startHungOnce) {
+          state.startHungOnce = true;
+          saveState(state);
+          if (BEHAVIOR === "start-hangs-after-started") {
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          }
+          break;
+        }
+        if (BEHAVIOR === "start-delayed-interruptible") {
+          // turn/started arrives before the start response, as a slow app-server may do.
+          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          const timer = setTimeout(() => {}, 60000);
+          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
+          setTimeout(() => send({ id: message.id, result: { turn: buildTurn(turnId) } }), 600);
+          break;
+        }
 	        send({ id: message.id, result: { turn: buildTurn(turnId) } });
 
         const payload = message.params.outputSchema && message.params.outputSchema.properties && message.params.outputSchema.properties.verdict
@@ -742,6 +761,9 @@ rl.on("line", (line) => {
 	          threadId: message.params.threadId,
 	          turnId: message.params.turnId
 	        };
+        if (BEHAVIOR === "interruptible-slow-task" || BEHAVIOR === "start-delayed-interruptible" || BEHAVIOR === "start-hangs-after-started") {
+          state.requestOrder = [...(state.requestOrder || []), "interrupt:" + message.params.turnId];
+        }
 	        saveState(state);
 	        const pending = interruptibleTurns.get(message.params.turnId);
 	        if (pending) {

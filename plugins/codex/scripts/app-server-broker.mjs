@@ -129,6 +129,14 @@ async function main() {
   let activeRequestSocket = null;
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
+  // The turn owned by the active stream. When its owner disconnects nobody can receive the
+  // result any more, so the broker interrupts it before releasing the owner's subscriptions.
+  let activeStreamTurn = null;
+  // One record per streaming start whose response has not arrived: { socket, turn, settled, settle }.
+  let pendingStart = null;
+  const ORPHAN_INTERRUPT_WAIT_MS = 3000;
+  const PENDING_START_WAIT_MS =
+    Number(process.env.CODEX_BROKER_PENDING_START_WAIT_MS) > 0 ? Number(process.env.CODEX_BROKER_PENDING_START_WAIT_MS) : 10_000;
   const sockets = new Set();
   // App-server subscriptions belong to the broker's single upstream connection.
   // Mirror downstream ownership so one client cannot release another client's thread.
@@ -357,16 +365,60 @@ async function main() {
   }
 
   function clearSocketOwnership(socket) {
+    let orphanTurn = null;
     if (activeRequestSocket === socket) {
       activeRequestSocket = null;
     }
     if (activeStreamSocket === socket) {
+      orphanTurn = activeStreamTurn;
       activeStreamSocket = null;
       activeStreamThreadIds = null;
+      activeStreamTurn = null;
     }
+    return orphanTurn;
+  }
+
+  async function interruptOrphanTurn(turn) {
+    if (!turn?.threadId || !turn?.turnId || appClient.closed) {
+      return;
+    }
+    const request = appClient.request("turn/interrupt", { threadId: turn.threadId, turnId: turn.turnId }).catch((error) => {
+      process.stderr.write(
+        `Failed to interrupt orphaned Codex turn ${turn.turnId}: ${error instanceof Error ? error.message : String(error)}\n`
+      );
+    });
+    // Interrupt before the subscription is released, but never let a hung interrupt block cleanup.
+    await settleWithin(request, ORPHAN_INTERRUPT_WAIT_MS);
+  }
+
+  function releaseDisconnectedSocket(socket) {
+    sockets.delete(socket);
+    const orphanTurn = clearSocketOwnership(socket);
+    const ownPending = pendingStart?.socket === socket ? pendingStart : null;
+    void (async () => {
+      if (ownPending) {
+        // The start is still in flight and its response path interrupts the turn. Wait for it
+        // (bounded) so the interrupt precedes releasing this socket's claims. If it never answers,
+        // stop blocking other clients, interrupt any turn already reported, and release anyway.
+        const answered = await settleWithin(ownPending.settled, PENDING_START_WAIT_MS);
+        if (!answered) {
+          if (pendingStart === ownPending) {
+            pendingStart = null;
+          }
+          await interruptOrphanTurn(ownPending.turn);
+        }
+      }
+      await interruptOrphanTurn(orphanTurn);
+      await releaseThreadOwners(socket);
+    })();
   }
 
   function routeNotification(message) {
+    // Capture the first turn/started while a start is pending, even if its owner already
+    // disconnected. Later ones may belong to subagents.
+    if (message.method === "turn/started" && pendingStart && !pendingStart.turn && message.params?.turn?.id) {
+      pendingStart.turn = { threadId: message.params.threadId ?? null, turnId: message.params.turn.id };
+    }
     const target = activeRequestSocket ?? activeStreamSocket;
     trackNotificationSubscriptions(message);
     if (!target) {
@@ -378,6 +430,7 @@ async function main() {
       if (!threadId || !activeStreamThreadIds || activeStreamThreadIds.has(threadId)) {
         activeStreamSocket = null;
         activeStreamThreadIds = null;
+        activeStreamTurn = null;
         if (activeRequestSocket === target) {
           activeRequestSocket = null;
         }
@@ -452,10 +505,16 @@ async function main() {
       }
 
       const allowInterruptDuringActiveStream =
-        isInterruptRequest(message) && activeStreamSocket && activeStreamSocket !== socket && !activeRequestSocket;
+        isInterruptRequest(message) &&
+        activeStreamSocket &&
+        activeStreamSocket !== socket &&
+        !activeRequestSocket &&
+        !pendingStart;
 
       if (
-        ((activeRequestSocket && activeRequestSocket !== socket) || (activeStreamSocket && activeStreamSocket !== socket)) &&
+        ((activeRequestSocket && activeRequestSocket !== socket) ||
+          (activeStreamSocket && activeStreamSocket !== socket) ||
+          (pendingStart && pendingStart.socket !== socket)) &&
         !allowInterruptDuringActiveStream
       ) {
         send(socket, {
@@ -499,6 +558,20 @@ async function main() {
         void releaseThreadOwners(socket, new Set([...claim.threadIds, ...claim.inheritedThreadIds]));
       };
       activeRequestSocket = socket;
+      let myPending = null;
+      if (isStreaming) {
+        let settle;
+        const settled = new Promise((resolve) => {
+          settle = resolve;
+        });
+        myPending = { socket, turn: null, settled, settle };
+        pendingStart = myPending;
+      }
+      const clearPendingStart = () => {
+        if (myPending && pendingStart === myPending) {
+          pendingStart = null;
+        }
+      };
       // Let an in-flight unsubscribe for the same thread settle first so it cannot
       // overtake the new subscription, and so an explicit unsubscribe does not
       // queue behind it while this socket holds the busy slot. The wait is
@@ -526,6 +599,8 @@ async function main() {
         if (activeRequestSocket === socket) {
           activeRequestSocket = null;
         }
+        clearPendingStart();
+        myPending?.settle(false);
         rollBackClaim();
         return;
       }
@@ -535,6 +610,19 @@ async function main() {
           message.method === "thread/unsubscribe"
             ? await handleThreadUnsubscribe(socket, message.params ?? {})
             : await appClient.request(message.method, message.params ?? {});
+        let startedTurn = null;
+        if (isStreaming) {
+          // The start response is authoritative for the turn id; reviews run on reviewThreadId.
+          startedTurn = result?.turn?.id
+            ? { threadId: result?.reviewThreadId ?? message.params?.threadId ?? null, turnId: result.turn.id }
+            : myPending.turn;
+          clearPendingStart();
+          if (socket.destroyed || !sockets.has(socket)) {
+            // The owner left while the start was pending: stop the turn before its subscription is released.
+            await interruptOrphanTurn(startedTurn);
+          }
+          myPending.settle(true);
+        }
         trackSubscriptionResults(socket, message.method, result);
         if (provisionalClaims.get(socket) === claim) {
           provisionalClaims.delete(socket);
@@ -543,11 +631,14 @@ async function main() {
         if (isStreaming && !socket.destroyed && sockets.has(socket)) {
           activeStreamSocket = socket;
           activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
+          activeStreamTurn = startedTurn;
         }
         if (activeRequestSocket === socket) {
           activeRequestSocket = null;
         }
       } catch (error) {
+        clearPendingStart();
+        myPending?.settle(false);
         send(socket, {
           id: message.id,
           error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)
@@ -579,17 +670,16 @@ async function main() {
       }
     });
 
-    socket.on("close", () => {
-      sockets.delete(socket);
-      clearSocketOwnership(socket);
-      void releaseThreadOwners(socket);
-    });
-
-    socket.on("error", () => {
-      sockets.delete(socket);
-      clearSocketOwnership(socket);
-      void releaseThreadOwners(socket);
-    });
+    let released = false;
+    const onGone = () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      releaseDisconnectedSocket(socket);
+    };
+    socket.on("close", onGone);
+    socket.on("error", onGone);
   });
 
   process.on("SIGTERM", async () => {
