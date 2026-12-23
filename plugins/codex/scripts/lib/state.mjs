@@ -26,16 +26,16 @@ function defaultState() {
   };
 }
 
-export function resolveStateDir(cwd) {
-  const workspaceRoot = resolveWorkspaceRoot(cwd);
-  let canonicalWorkspaceRoot = workspaceRoot;
+export function resolveStateDir(cwd, { workspaceRoot } = {}) {
+  const resolvedRoot = workspaceRoot ?? resolveWorkspaceRoot(cwd);
+  let canonicalWorkspaceRoot = resolvedRoot;
   try {
-    canonicalWorkspaceRoot = fs.realpathSync.native(workspaceRoot);
+    canonicalWorkspaceRoot = fs.realpathSync.native(resolvedRoot);
   } catch {
-    canonicalWorkspaceRoot = workspaceRoot;
+    canonicalWorkspaceRoot = resolvedRoot;
   }
 
-  const slugSource = path.basename(workspaceRoot) || "workspace";
+  const slugSource = path.basename(resolvedRoot) || "workspace";
   const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
   const pluginDataDir = process.env[PLUGIN_DATA_ENV];
@@ -43,20 +43,20 @@ export function resolveStateDir(cwd) {
   return path.join(stateRoot, `${slug}-${hash}`);
 }
 
-export function resolveStateFile(cwd) {
-  return path.join(resolveStateDir(cwd), STATE_FILE_NAME);
+export function resolveStateFile(cwd, options) {
+  return path.join(resolveStateDir(cwd, options), STATE_FILE_NAME);
 }
 
-export function resolveJobsDir(cwd) {
-  return path.join(resolveStateDir(cwd), JOBS_DIR_NAME);
+export function resolveJobsDir(cwd, options) {
+  return path.join(resolveStateDir(cwd, options), JOBS_DIR_NAME);
 }
 
-export function ensureStateDir(cwd) {
-  fs.mkdirSync(resolveJobsDir(cwd), { recursive: true });
+export function ensureStateDir(cwd, options) {
+  fs.mkdirSync(resolveJobsDir(cwd, options), { recursive: true });
 }
 
-export function loadState(cwd) {
-  const stateFile = resolveStateFile(cwd);
+export function loadState(cwd, options) {
+  const stateFile = resolveStateFile(cwd, options);
   if (!fs.existsSync(stateFile)) {
     return defaultState();
   }
@@ -89,9 +89,9 @@ function removeFileIfExists(filePath) {
   }
 }
 
-export function saveState(cwd, state) {
-  const previousJobs = loadState(cwd).jobs;
-  ensureStateDir(cwd);
+export function saveState(cwd, state, options) {
+  const previousJobs = loadState(cwd, options).jobs;
+  ensureStateDir(cwd, options);
   const nextJobs = pruneJobs(state.jobs ?? []);
   const nextState = {
     version: STATE_VERSION,

@@ -69,12 +69,12 @@ export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile
   return child;
 }
 
-function resolveBrokerStateFile(cwd) {
-  return path.join(resolveStateDir(cwd), BROKER_STATE_FILE);
+function resolveBrokerStateFile(cwd, options) {
+  return path.join(resolveStateDir(cwd, options), BROKER_STATE_FILE);
 }
 
-export function loadBrokerSession(cwd) {
-  const stateFile = resolveBrokerStateFile(cwd);
+export function loadBrokerSession(cwd, options) {
+  const stateFile = resolveBrokerStateFile(cwd, options);
   if (!fs.existsSync(stateFile)) {
     return null;
   }
@@ -92,8 +92,8 @@ export function saveBrokerSession(cwd, session) {
   fs.writeFileSync(resolveBrokerStateFile(cwd), `${JSON.stringify(session, null, 2)}\n`, "utf8");
 }
 
-export function clearBrokerSession(cwd) {
-  const stateFile = resolveBrokerStateFile(cwd);
+export function clearBrokerSession(cwd, options) {
+  const stateFile = resolveBrokerStateFile(cwd, options);
   if (fs.existsSync(stateFile)) {
     fs.unlinkSync(stateFile);
   }

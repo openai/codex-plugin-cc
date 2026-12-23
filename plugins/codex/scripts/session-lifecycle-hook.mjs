@@ -39,18 +39,18 @@ function appendEnvVar(name, value) {
   fs.appendFileSync(process.env.CLAUDE_ENV_FILE, `export ${name}=${shellEscape(value)}\n`, "utf8");
 }
 
-function cleanupSessionJobs(cwd, sessionId) {
+function cleanupSessionJobs(cwd, sessionId, workspaceRoot = resolveWorkspaceRoot(cwd)) {
   if (!cwd || !sessionId) {
     return;
   }
 
-  const workspaceRoot = resolveWorkspaceRoot(cwd);
-  const stateFile = resolveStateFile(workspaceRoot);
+  const options = { workspaceRoot };
+  const stateFile = resolveStateFile(cwd, options);
   if (!fs.existsSync(stateFile)) {
     return;
   }
 
-  const state = loadState(workspaceRoot);
+  const state = loadState(cwd, options);
   const removedJobs = state.jobs.filter((job) => job.sessionId === sessionId);
   if (removedJobs.length === 0) {
     return;
@@ -68,10 +68,14 @@ function cleanupSessionJobs(cwd, sessionId) {
     }
   }
 
-  saveState(workspaceRoot, {
-    ...state,
-    jobs: state.jobs.filter((job) => job.sessionId !== sessionId)
-  });
+  saveState(
+    cwd,
+    {
+      ...state,
+      jobs: state.jobs.filter((job) => job.sessionId !== sessionId)
+    },
+    options
+  );
 }
 
 function handleSessionStart(input) {
@@ -82,8 +86,10 @@ function handleSessionStart(input) {
 
 async function handleSessionEnd(input) {
   const cwd = input.cwd || process.cwd();
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  const workspaceOptions = { workspaceRoot };
   const brokerSession =
-    loadBrokerSession(cwd) ??
+    loadBrokerSession(cwd, workspaceOptions) ??
     (process.env[BROKER_ENDPOINT_ENV]
       ? {
           endpoint: process.env[BROKER_ENDPOINT_ENV],
@@ -101,7 +107,7 @@ async function handleSessionEnd(input) {
     await sendBrokerShutdown(brokerEndpoint);
   }
 
-  cleanupSessionJobs(cwd, input.session_id || process.env[SESSION_ID_ENV]);
+  cleanupSessionJobs(cwd, input.session_id || process.env[SESSION_ID_ENV], workspaceRoot);
   teardownBrokerSession({
     endpoint: brokerEndpoint,
     pidFile,
@@ -110,7 +116,7 @@ async function handleSessionEnd(input) {
     pid,
     killProcess: terminateProcessTree
   });
-  clearBrokerSession(cwd);
+  clearBrokerSession(cwd, workspaceOptions);
 }
 
 async function main() {
