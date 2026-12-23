@@ -1,7 +1,8 @@
 ---
 description: Check whether the local Codex CLI is ready and optionally toggle the stop-time review gate
 argument-hint: '[--enable-review-gate|--disable-review-gate]'
-allowed-tools: Bash(node:*), Bash(npm:*), AskUserQuestion
+disable-model-invocation: true
+allowed-tools: Bash(node:*), AskUserQuestion
 ---
 
 Run:
