@@ -1,3 +1,4 @@
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -102,4 +103,64 @@ test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", 
       .flatMap((jobId) => [`${jobId}.json`, `${jobId}.log`])
       .sort()
   );
+});
+
+test("stop-review-gate-hook fails fast when Codex is not logged in", () => {
+  const dir = makeTempDir();
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const prevPluginData = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.CLAUDE_PLUGIN_DATA = dir;
+  let result;
+  try {
+    saveState(dir, {
+      version: 1,
+      config: { stopReviewGate: true },
+      jobs: []
+    });
+
+    // Shim `codex` to pass availability checks (`--version`, `app-server --help`)
+    // while reporting not logged in for auth checks.
+    const shimJs = path.join(binDir, "codex-shim.mjs");
+    fs.writeFileSync(
+      shimJs,
+      `
+      const args = process.argv.slice(2);
+      if (args[0] === "--version") { console.log("codex-cli 0.162.0"); process.exit(0); }
+      if (args[0] === "app-server" && args[1] === "--help") { console.log("help"); process.exit(0); }
+      if (args[0] === "login" && args[1] === "status") { console.error("Not logged in"); process.exit(1); }
+      process.exit(1);
+      `,
+      "utf8"
+    );
+    if (process.platform === "win32") {
+      fs.writeFileSync(path.join(binDir, "codex.cmd"), `@echo off\r\n"${process.execPath}" "${shimJs}" %*\r\n`, "utf8");
+    } else {
+      const sh = path.join(binDir, "codex");
+      fs.writeFileSync(sh, `#!/bin/sh\n"${process.execPath}" "${shimJs}" "$@"\n`, { mode: 0o755 });
+    }
+
+    const hookPath = path.resolve("plugins/codex/scripts/stop-review-gate-hook.mjs");
+    result = spawnSync(process.execPath, [hookPath], {
+      cwd: dir,
+      input: JSON.stringify({ cwd: dir }),
+      encoding: "utf8",
+      timeout: 10000,
+      env: {
+        ...process.env,
+        CLAUDE_PLUGIN_DATA: dir,
+        PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`
+      }
+    });
+  } finally {
+    if (prevPluginData === undefined) {
+      delete process.env.CLAUDE_PLUGIN_DATA;
+    } else {
+      process.env.CLAUDE_PLUGIN_DATA = prevPluginData;
+    }
+  }
+
+  assert.equal(result.status, 0);
+  assert.match(result.stderr, /not logged in/i);
+  assert.match(result.stderr, /--disable-review-gate/);
 });
