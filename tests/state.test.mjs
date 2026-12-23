@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 
 import { makeTempDir } from "./helpers.mjs";
 import { resolveJobFile, resolveJobLogFile, resolveStateDir, resolveStateFile, saveState } from "../plugins/codex/scripts/lib/state.mjs";
+import { resolveWorkspaceRoot } from "../plugins/codex/scripts/lib/workspace.mjs";
 
 test("resolveStateDir uses a temp-backed per-workspace directory", () => {
   const workspace = makeTempDir();
@@ -102,4 +103,12 @@ test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", 
       .flatMap((jobId) => [`${jobId}.json`, `${jobId}.log`])
       .sort()
   );
+});
+
+test("resolveStateDir reuses an explicit workspaceRoot", () => {
+  const dir = makeTempDir();
+  const root = resolveWorkspaceRoot(dir);
+  const a = resolveStateDir(dir);
+  const b = resolveStateDir(dir, { workspaceRoot: root });
+  assert.equal(a, b);
 });
