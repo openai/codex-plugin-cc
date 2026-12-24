@@ -19,13 +19,16 @@ const readline = require("node:readline");
 
 	function loadState() {
 	  if (!fs.existsSync(STATE_PATH)) {
-	    return { nextThreadId: 1, nextTurnId: 1, appServerStarts: 0, threads: [], capabilities: null, lastInterrupt: null };
+	    return { nextThreadId: 1, nextTurnId: 1, appServerStarts: 0, threads: [], subscriptions: [], unsubscribeRequests: [], requestOrder: [], capabilities: null, lastInterrupt: null };
 	  }
 	  return JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
 	}
 
 function saveState(state) {
-  fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2));
+  // Write atomically so a test reading the file never sees a partial document.
+  const tmpPath = STATE_PATH + ".tmp";
+  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2));
+  fs.renameSync(tmpPath, STATE_PATH);
 }
 
 function requiresExperimental(field, message, state) {
@@ -42,6 +45,8 @@ function now() {
 function buildThread(thread) {
   return {
     id: thread.id,
+    forkedFromId: thread.forkedFromId || null,
+    parentThreadId: thread.parentThreadId || null,
     preview: thread.preview || "",
     ephemeral: Boolean(thread.ephemeral),
     modelProvider: "openai",
@@ -116,9 +121,12 @@ function send(message) {
   process.stdout.write(JSON.stringify(message) + "\\n");
 }
 
-function nextThread(state, cwd, ephemeral) {
+function nextThread(state, cwd, ephemeral, { forkedFromId = null, parentThreadId = null } = {}) {
   const thread = {
-    id: "thr_" + state.nextThreadId++,
+    // The real app-server names threads with UUIDs and parses them case-insensitively.
+    id: BEHAVIOR === "uuid-threads" ? "aaaaaaaa-0000-4000-8000-" + String(state.nextThreadId++).padStart(12, "0") : "thr_" + state.nextThreadId++,
+    forkedFromId,
+    parentThreadId,
     cwd: cwd || process.cwd(),
     name: null,
     preview: "",
@@ -132,7 +140,8 @@ function nextThread(state, cwd, ephemeral) {
 }
 
 function ensureThread(state, threadId) {
-  const thread = state.threads.find((candidate) => candidate.id === threadId);
+  const wanted = BEHAVIOR === "uuid-threads" && typeof threadId === "string" ? threadId.toLowerCase() : threadId;
+  const thread = state.threads.find((candidate) => candidate.id === wanted);
   if (!thread) {
     throw new Error("unknown thread " + threadId);
   }
@@ -313,8 +322,10 @@ rl.on("line", (line) => {
           throw new Error("thread/start.persistFullHistory requires experimentalApi capability");
         }
         const thread = nextThread(state, message.params.cwd, message.params.ephemeral);
+        state.subscriptions = [...new Set([...(state.subscriptions || []), thread.id])];
+        saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
-        send({ method: "thread/started", params: { thread: { id: thread.id } } });
+        send({ method: "thread/started", params: { thread: buildThread(thread) } });
         break;
       }
 
@@ -341,13 +352,103 @@ rl.on("line", (line) => {
       }
 
       case "thread/resume": {
+        if (BEHAVIOR === "with-delayed-subagent" && message.params.persistFullHistory === true) {
+          state.nestedSubagentRequested = true;
+          saveState(state);
+          setTimeout(() => {
+            send({ id: message.id, error: { code: -32000, message: "forced resume failure after child arrival" } });
+          }, 250);
+          break;
+        }
+        if (BEHAVIOR === "resume-fails-unsubscribe-hangs" && message.params.persistFullHistory === true) {
+          setTimeout(() => {
+            send({ id: message.id, error: { code: -32000, message: "forced resume failure" } });
+          }, 50);
+          break;
+        }
+        if (BEHAVIOR === "overlapping-resume" && message.params.persistFullHistory === true) {
+          setTimeout(() => {
+            send({ id: message.id, error: { code: -32000, message: "forced delayed resume failure" } });
+          }, 100);
+          break;
+        }
         if (requiresExperimental("persistExtendedHistory", message, state) || requiresExperimental("persistFullHistory", message, state)) {
           throw new Error("thread/resume.persistFullHistory requires experimentalApi capability");
         }
         const thread = ensureThread(state, message.params.threadId);
         thread.updatedAt = now();
+        if (BEHAVIOR === "unsubscribe-delayed" || BEHAVIOR === "resume-fails-unsubscribe-hangs") {
+          state.requestOrder = [...(state.requestOrder || []), "thread/resume"];
+        }
+        state.subscriptions = [...new Set([...(state.subscriptions || []), thread.id])];
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: { type: "readOnly", access: { type: "fullAccess" }, networkAccess: false }, reasoningEffort: null } });
+        break;
+      }
+
+      case "thread/fork": {
+        const sourceThread = ensureThread(state, message.params.threadId);
+        const thread = nextThread(state, sourceThread.cwd, message.params.ephemeral, { forkedFromId: sourceThread.id });
+        state.subscriptions = [...new Set([...(state.subscriptions || []), thread.id])];
+        saveState(state);
+        send({ id: message.id, result: { thread: buildThread(thread) } });
+        send({ method: "thread/started", params: { thread: buildThread(thread) } });
+        break;
+      }
+
+      case "thread/unsubscribe": {
+        const subscriptions = state.subscriptions || [];
+        const wasSubscribed = subscriptions.includes(message.params.threadId);
+        const wasLoaded = state.threads.some((thread) => thread.id === message.params.threadId);
+        state.unsubscribeRequests = [...(state.unsubscribeRequests || []), message.params.threadId];
+        if (BEHAVIOR === "interruptible-slow-task" || BEHAVIOR === "start-delayed-interruptible" || BEHAVIOR === "start-hangs-after-started" || BEHAVIOR === "start-hangs-late-started" || BEHAVIOR === "start-hangs-late-completed" || BEHAVIOR.startsWith("steer-late-") || BEHAVIOR.startsWith("orphan-steer-") || BEHAVIOR === "uuid-threads") {
+          state.requestOrder = [...(state.requestOrder || []), "unsubscribe:" + message.params.threadId];
+        }
+        if (BEHAVIOR === "resume-fails-unsubscribe-hangs") {
+          saveState(state);
+          break;
+        }
+        if (BEHAVIOR === "unsubscribe-fails-once-delayed" && state.unsubscribeRequests.length === 1) {
+          saveState(state);
+          setTimeout(() => {
+            send({ id: message.id, error: { code: -32000, message: "thread unsubscribe failed" } });
+          }, 300);
+          break;
+        }
+        if (
+          BEHAVIOR === "unsubscribe-fails" ||
+          (BEHAVIOR === "unsubscribe-fails-once" && state.unsubscribeRequests.length === 1)
+        ) {
+          saveState(state);
+          send({ id: message.id, error: { code: -32000, message: "thread unsubscribe failed" } });
+          break;
+        }
+        if (BEHAVIOR === "unsubscribe-delayed") {
+          state.subscriptions = subscriptions.filter((threadId) => threadId !== message.params.threadId);
+          saveState(state);
+          setTimeout(() => {
+            const delayedState = loadState();
+            delayedState.requestOrder = [...(delayedState.requestOrder || []), "unsubscribe:response"];
+            saveState(delayedState);
+            send({
+              id: message.id,
+              result: { status: wasSubscribed ? "unsubscribed" : wasLoaded ? "notSubscribed" : "notLoaded" }
+            });
+          }, 300);
+          break;
+        }
+        if (BEHAVIOR === "unsubscribe-notifies") {
+          send({
+            method: "thread/status/changed",
+            params: { threadId: message.params.threadId, status: { type: "idle" } }
+          });
+        }
+        state.subscriptions = subscriptions.filter((threadId) => threadId !== message.params.threadId);
+        saveState(state);
+        send({
+          id: message.id,
+          result: { status: wasSubscribed ? "unsubscribed" : wasLoaded ? "notSubscribed" : "notLoaded" }
+        });
         break;
       }
 
@@ -404,14 +505,48 @@ rl.on("line", (line) => {
         break;
       }
 
+      case "thread/compact/start": {
+        // The compaction response carries no turn id. With compact-with-child, a child thread starts and
+        // completes before the compaction itself completes.
+        const thread = ensureThread(state, message.params.threadId);
+        const turnId = nextTurnId(state);
+        send({ id: message.id, result: {} });
+        if (BEHAVIOR === "compact-with-child") {
+          setTimeout(() => {
+            const childState = loadState();
+            const child = nextThread(childState, thread.cwd, true, { parentThreadId: thread.id });
+            const childTurnId = nextTurnId(childState);
+            childState.subscriptions = [...new Set([...(childState.subscriptions || []), child.id])];
+            saveState(childState);
+            send({ method: "thread/started", params: { thread: buildThread(child) } });
+            send({ method: "turn/started", params: { threadId: child.id, turn: buildTurn(childTurnId) } });
+            send({ method: "turn/completed", params: { threadId: child.id, turn: buildTurn(childTurnId, "completed") } });
+          }, 200);
+          setTimeout(() => {
+            send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
+          }, 1000);
+        } else {
+          send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
+        }
+        break;
+      }
+
       case "review/start": {
         const thread = ensureThread(state, message.params.threadId);
         let reviewThread = thread;
         if (message.params.delivery === "detached") {
           reviewThread = nextThread(state, thread.cwd, true);
+          state.subscriptions = [...new Set([...(state.subscriptions || []), reviewThread.id])];
+          saveState(state);
           send({ method: "thread/started", params: { thread: { id: reviewThread.id } } });
         }
         const turnId = nextTurnId(state);
+        if (BEHAVIOR === "review-completes-before-response") {
+          // The review finishes before its start response arrives, as a slow app-server may do.
+          emitTurnCompleted(reviewThread.id, turnId, []);
+          setTimeout(() => send({ id: message.id, result: { turn: buildTurn(turnId), reviewThreadId: reviewThread.id } }), 300);
+          break;
+        }
         send({ id: message.id, result: { turn: buildTurn(turnId), reviewThreadId: reviewThread.id } });
         emitTurnCompleted(reviewThread.id, turnId, [
           {
@@ -452,24 +587,167 @@ rl.on("line", (line) => {
 	          prompt
 	        };
 	        saveState(state);
+        if (BEHAVIOR === "collab-after-unsubscribe" && !state.collabChildId) {
+          // A subagent starts at once; the parent's collaboration item naming it completes 800ms later.
+          const child = nextThread(state, thread.cwd, true, { parentThreadId: thread.id });
+          state.collabChildId = child.id;
+          state.subscriptions = [...new Set([...(state.subscriptions || []), child.id])];
+          saveState(state);
+          send({ id: message.id, result: { turn: buildTurn(turnId) } });
+          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          send({ method: "thread/started", params: { thread: buildThread(child) } });
+          const collab = (status) => ({
+            type: "collabAgentToolCall",
+            id: "collab_" + turnId,
+            tool: "wait",
+            status,
+            senderThreadId: thread.id,
+            receiverThreadIds: [child.id],
+            prompt: "wait",
+            model: null,
+            reasoningEffort: null,
+            agentsStates: {}
+          });
+          send({ method: "item/started", params: { threadId: thread.id, turnId, item: collab("inProgress") } });
+          setTimeout(() => {
+            send({ method: "item/completed", params: { threadId: thread.id, turnId, item: collab("completed") } });
+            send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
+          }, 800);
+          break;
+        }
+        if (BEHAVIOR === "orphan-steer-a" || BEHAVIOR === "orphan-steer-b") {
+          // The first start (X) keeps running. A start on another thread (Y) answers after 800ms and its
+          // interrupt answers slowly. A later start on X's thread steers into X.
+          if (!state.osX) {
+            state.osX = { threadId: thread.id, turnId };
+            saveState(state);
+            send({ id: message.id, result: { turn: buildTurn(turnId) } });
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+            interruptibleTurns.set(turnId, { threadId: thread.id, timer: setTimeout(() => {}, 60000) });
+          } else if (thread.id === state.osX.threadId) {
+            const steered = state.osX.turnId;
+            setTimeout(() => send({ id: message.id, result: { turn: buildTurn(steered) } }), BEHAVIOR === "orphan-steer-a" ? 0 : 2500);
+          } else if (state.osY) {
+            // Any later start on another thread is an ordinary running turn.
+            send({ id: message.id, result: { turn: buildTurn(turnId) } });
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+            interruptibleTurns.set(turnId, { threadId: thread.id, timer: setTimeout(() => {}, 60000) });
+          } else {
+            state.osY = turnId;
+            saveState(state);
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+            interruptibleTurns.set(turnId, { threadId: thread.id, timer: setTimeout(() => {}, 60000) });
+            setTimeout(() => send({ id: message.id, result: { turn: buildTurn(turnId) } }), 800);
+          }
+          break;
+        }
+        if (BEHAVIOR === "steer-late-a-first" || BEHAVIOR === "steer-late-b-pending") {
+          // A later start on the same thread steers into the running turn and gets the same turn id.
+          // The first start's response is late; the second answers at once or after the first.
+          const steered = state.steerTurn && state.steerTurn.threadId === thread.id ? state.steerTurn.turnId : null;
+          if (!steered) {
+            state.steerTurn = { threadId: thread.id, turnId };
+            saveState(state);
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+            interruptibleTurns.set(turnId, { threadId: thread.id, timer: setTimeout(() => {}, 60000) });
+            setTimeout(() => send({ id: message.id, result: { turn: buildTurn(turnId) } }), BEHAVIOR === "steer-late-a-first" ? 1500 : 1200);
+          } else {
+            setTimeout(() => send({ id: message.id, result: { turn: buildTurn(steered) } }), BEHAVIOR === "steer-late-a-first" ? 0 : 2500);
+          }
+          break;
+        }
+        if (BEHAVIOR === "start-hangs-late-completed") {
+          // The first start hangs and reports its completion late; later starts answer and keep running.
+          const isFirst = !state.lateCompletedSent;
+          state.lateCompletedSent = true;
+          saveState(state);
+          if (isFirst) {
+            setTimeout(() => {
+              send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
+            }, 1500);
+          } else {
+            send({ id: message.id, result: { turn: buildTurn(turnId) } });
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          }
+          break;
+        }
+        if (BEHAVIOR === "start-hangs-late-started") {
+          // Every start hangs. Only the first one reports turn/started, and only after a delay.
+          const isFirst = !state.lateStartedSent;
+          state.lateStartedSent = true;
+          saveState(state);
+          if (isFirst) {
+            setTimeout(() => {
+              send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+            }, 1500);
+          }
+          break;
+        }
+        if ((BEHAVIOR === "start-hangs" || BEHAVIOR === "start-hangs-after-started") && !state.startHungOnce) {
+          state.startHungOnce = true;
+          saveState(state);
+          if (BEHAVIOR === "start-hangs-after-started") {
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          }
+          break;
+        }
+        if (BEHAVIOR === "start-delayed-interruptible") {
+          // turn/started arrives before the start response, as a slow app-server may do.
+          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          const timer = setTimeout(() => {}, 60000);
+          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
+          setTimeout(() => send({ id: message.id, result: { turn: buildTurn(turnId) } }), 600);
+          break;
+        }
 	        send({ id: message.id, result: { turn: buildTurn(turnId) } });
 
         const payload = message.params.outputSchema && message.params.outputSchema.properties && message.params.outputSchema.properties.verdict
           ? structuredReviewPayload(prompt)
           : taskPayload(prompt, thread.name && thread.name.startsWith("Codex Companion Task") && prompt.includes("Continue from the current thread state"));
 
+        if (BEHAVIOR === "with-delayed-subagent") {
+          setTimeout(() => {
+            const delayedState = loadState();
+            const subThread = nextThread(delayedState, thread.cwd, true, { parentThreadId: thread.id });
+            const subThreadRecord = ensureThread(delayedState, subThread.id);
+            subThreadRecord.name = "delayed-design-challenger";
+            delayedState.subscriptions = [...new Set([...(delayedState.subscriptions || []), subThread.id])];
+            saveState(delayedState);
+            const subTurnId = nextTurnId(delayedState);
+            send({ method: "thread/started", params: { thread: { ...buildThread(subThreadRecord), name: subThreadRecord.name, agentNickname: subThreadRecord.name } } });
+            send({ method: "turn/started", params: { threadId: subThread.id, turn: buildTurn(subTurnId) } });
+            send({ method: "turn/completed", params: { threadId: subThread.id, turn: buildTurn(subTurnId, "completed") } });
+            if (delayedState.nestedSubagentRequested) {
+              setTimeout(() => {
+                const nestedState = loadState();
+                const grandchild = nextThread(nestedState, thread.cwd, true, { parentThreadId: subThread.id });
+                const grandchildRecord = ensureThread(nestedState, grandchild.id);
+                grandchildRecord.name = "delayed-design-grandchild";
+                nestedState.subscriptions = [...new Set([...(nestedState.subscriptions || []), grandchild.id])];
+                saveState(nestedState);
+                send({ method: "thread/started", params: { thread: { ...buildThread(grandchildRecord), name: grandchildRecord.name, agentNickname: grandchildRecord.name } } });
+              }, 100);
+            }
+          }, 100);
+          break;
+        }
+
         if (
           BEHAVIOR === "with-subagent" ||
+          BEHAVIOR === "with-receiver-only-subagent" ||
           BEHAVIOR === "with-late-subagent-message" ||
           BEHAVIOR === "with-subagent-no-main-turn-completed"
         ) {
-          const subThread = nextThread(state, thread.cwd, true);
+          const subThread = nextThread(state, thread.cwd, true, { parentThreadId: thread.id });
           const subThreadRecord = ensureThread(state, subThread.id);
           subThreadRecord.name = "design-challenger";
+          state.subscriptions = [...new Set([...(state.subscriptions || []), subThread.id])];
           saveState(state);
           const subTurnId = nextTurnId(state);
 
-          send({ method: "thread/started", params: { thread: { ...buildThread(subThreadRecord), name: "design-challenger", agentNickname: "design-challenger" } } });
+          if (BEHAVIOR !== "with-receiver-only-subagent") {
+            send({ method: "thread/started", params: { thread: { ...buildThread(subThreadRecord), name: "design-challenger", agentNickname: "design-challenger" } } });
+          }
           send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
           send({
             method: "item/started",
@@ -613,7 +891,22 @@ rl.on("line", (line) => {
 	          threadId: message.params.threadId,
 	          turnId: message.params.turnId
 	        };
+        if (BEHAVIOR === "interruptible-slow-task" || BEHAVIOR === "start-delayed-interruptible" || BEHAVIOR === "start-hangs-after-started" || BEHAVIOR === "start-hangs-late-started" || BEHAVIOR === "start-hangs-late-completed" || BEHAVIOR.startsWith("steer-late-") || BEHAVIOR.startsWith("orphan-steer-") || BEHAVIOR === "uuid-threads") {
+          state.requestOrder = [...(state.requestOrder || []), "interrupt:" + message.params.turnId];
+        }
 	        saveState(state);
+        if (BEHAVIOR.startsWith("orphan-steer-") && message.params.turnId === state.osY) {
+          const slow = interruptibleTurns.get(message.params.turnId);
+          interruptibleTurns.delete(message.params.turnId);
+          setTimeout(() => {
+            if (slow) {
+              clearTimeout(slow.timer);
+              send({ method: "turn/completed", params: { threadId: slow.threadId, turn: buildTurn(message.params.turnId, "interrupted") } });
+            }
+            send({ id: message.id, result: {} });
+          }, 1000);
+          break;
+        }
 	        const pending = interruptibleTurns.get(message.params.turnId);
 	        if (pending) {
 	          clearTimeout(pending.timer);
