@@ -123,7 +123,8 @@ function send(message) {
 
 function nextThread(state, cwd, ephemeral, { forkedFromId = null, parentThreadId = null } = {}) {
   const thread = {
-    id: "thr_" + state.nextThreadId++,
+    // The real app-server names threads with UUIDs and parses them case-insensitively.
+    id: BEHAVIOR === "uuid-threads" ? "aaaaaaaa-0000-4000-8000-" + String(state.nextThreadId++).padStart(12, "0") : "thr_" + state.nextThreadId++,
     forkedFromId,
     parentThreadId,
     cwd: cwd || process.cwd(),
@@ -139,7 +140,8 @@ function nextThread(state, cwd, ephemeral, { forkedFromId = null, parentThreadId
 }
 
 function ensureThread(state, threadId) {
-  const thread = state.threads.find((candidate) => candidate.id === threadId);
+  const wanted = BEHAVIOR === "uuid-threads" && typeof threadId === "string" ? threadId.toLowerCase() : threadId;
+  const thread = state.threads.find((candidate) => candidate.id === wanted);
   if (!thread) {
     throw new Error("unknown thread " + threadId);
   }
@@ -399,7 +401,7 @@ rl.on("line", (line) => {
         const wasSubscribed = subscriptions.includes(message.params.threadId);
         const wasLoaded = state.threads.some((thread) => thread.id === message.params.threadId);
         state.unsubscribeRequests = [...(state.unsubscribeRequests || []), message.params.threadId];
-        if (BEHAVIOR === "interruptible-slow-task" || BEHAVIOR === "start-delayed-interruptible" || BEHAVIOR === "start-hangs-after-started") {
+        if (BEHAVIOR === "interruptible-slow-task" || BEHAVIOR === "start-delayed-interruptible" || BEHAVIOR === "start-hangs-after-started" || BEHAVIOR === "start-hangs-late-started" || BEHAVIOR === "start-hangs-late-completed" || BEHAVIOR.startsWith("steer-late-") || BEHAVIOR.startsWith("orphan-steer-") || BEHAVIOR === "uuid-threads") {
           state.requestOrder = [...(state.requestOrder || []), "unsubscribe:" + message.params.threadId];
         }
         if (BEHAVIOR === "resume-fails-unsubscribe-hangs") {
@@ -503,6 +505,32 @@ rl.on("line", (line) => {
         break;
       }
 
+      case "thread/compact/start": {
+        // The compaction response carries no turn id. With compact-with-child, a child thread starts and
+        // completes before the compaction itself completes.
+        const thread = ensureThread(state, message.params.threadId);
+        const turnId = nextTurnId(state);
+        send({ id: message.id, result: {} });
+        if (BEHAVIOR === "compact-with-child") {
+          setTimeout(() => {
+            const childState = loadState();
+            const child = nextThread(childState, thread.cwd, true, { parentThreadId: thread.id });
+            const childTurnId = nextTurnId(childState);
+            childState.subscriptions = [...new Set([...(childState.subscriptions || []), child.id])];
+            saveState(childState);
+            send({ method: "thread/started", params: { thread: buildThread(child) } });
+            send({ method: "turn/started", params: { threadId: child.id, turn: buildTurn(childTurnId) } });
+            send({ method: "turn/completed", params: { threadId: child.id, turn: buildTurn(childTurnId, "completed") } });
+          }, 200);
+          setTimeout(() => {
+            send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
+          }, 1000);
+        } else {
+          send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
+        }
+        break;
+      }
+
       case "review/start": {
         const thread = ensureThread(state, message.params.threadId);
         let reviewThread = thread;
@@ -513,6 +541,12 @@ rl.on("line", (line) => {
           send({ method: "thread/started", params: { thread: { id: reviewThread.id } } });
         }
         const turnId = nextTurnId(state);
+        if (BEHAVIOR === "review-completes-before-response") {
+          // The review finishes before its start response arrives, as a slow app-server may do.
+          emitTurnCompleted(reviewThread.id, turnId, []);
+          setTimeout(() => send({ id: message.id, result: { turn: buildTurn(turnId), reviewThreadId: reviewThread.id } }), 300);
+          break;
+        }
         send({ id: message.id, result: { turn: buildTurn(turnId), reviewThreadId: reviewThread.id } });
         emitTurnCompleted(reviewThread.id, turnId, [
           {
@@ -553,6 +587,102 @@ rl.on("line", (line) => {
 	          prompt
 	        };
 	        saveState(state);
+        if (BEHAVIOR === "collab-after-unsubscribe" && !state.collabChildId) {
+          // A subagent starts at once; the parent's collaboration item naming it completes 800ms later.
+          const child = nextThread(state, thread.cwd, true, { parentThreadId: thread.id });
+          state.collabChildId = child.id;
+          state.subscriptions = [...new Set([...(state.subscriptions || []), child.id])];
+          saveState(state);
+          send({ id: message.id, result: { turn: buildTurn(turnId) } });
+          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          send({ method: "thread/started", params: { thread: buildThread(child) } });
+          const collab = (status) => ({
+            type: "collabAgentToolCall",
+            id: "collab_" + turnId,
+            tool: "wait",
+            status,
+            senderThreadId: thread.id,
+            receiverThreadIds: [child.id],
+            prompt: "wait",
+            model: null,
+            reasoningEffort: null,
+            agentsStates: {}
+          });
+          send({ method: "item/started", params: { threadId: thread.id, turnId, item: collab("inProgress") } });
+          setTimeout(() => {
+            send({ method: "item/completed", params: { threadId: thread.id, turnId, item: collab("completed") } });
+            send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
+          }, 800);
+          break;
+        }
+        if (BEHAVIOR === "orphan-steer-a" || BEHAVIOR === "orphan-steer-b") {
+          // The first start (X) keeps running. A start on another thread (Y) answers after 800ms and its
+          // interrupt answers slowly. A later start on X's thread steers into X.
+          if (!state.osX) {
+            state.osX = { threadId: thread.id, turnId };
+            saveState(state);
+            send({ id: message.id, result: { turn: buildTurn(turnId) } });
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+            interruptibleTurns.set(turnId, { threadId: thread.id, timer: setTimeout(() => {}, 60000) });
+          } else if (thread.id === state.osX.threadId) {
+            const steered = state.osX.turnId;
+            setTimeout(() => send({ id: message.id, result: { turn: buildTurn(steered) } }), BEHAVIOR === "orphan-steer-a" ? 0 : 2500);
+          } else if (state.osY) {
+            // Any later start on another thread is an ordinary running turn.
+            send({ id: message.id, result: { turn: buildTurn(turnId) } });
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+            interruptibleTurns.set(turnId, { threadId: thread.id, timer: setTimeout(() => {}, 60000) });
+          } else {
+            state.osY = turnId;
+            saveState(state);
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+            interruptibleTurns.set(turnId, { threadId: thread.id, timer: setTimeout(() => {}, 60000) });
+            setTimeout(() => send({ id: message.id, result: { turn: buildTurn(turnId) } }), 800);
+          }
+          break;
+        }
+        if (BEHAVIOR === "steer-late-a-first" || BEHAVIOR === "steer-late-b-pending") {
+          // A later start on the same thread steers into the running turn and gets the same turn id.
+          // The first start's response is late; the second answers at once or after the first.
+          const steered = state.steerTurn && state.steerTurn.threadId === thread.id ? state.steerTurn.turnId : null;
+          if (!steered) {
+            state.steerTurn = { threadId: thread.id, turnId };
+            saveState(state);
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+            interruptibleTurns.set(turnId, { threadId: thread.id, timer: setTimeout(() => {}, 60000) });
+            setTimeout(() => send({ id: message.id, result: { turn: buildTurn(turnId) } }), BEHAVIOR === "steer-late-a-first" ? 1500 : 1200);
+          } else {
+            setTimeout(() => send({ id: message.id, result: { turn: buildTurn(steered) } }), BEHAVIOR === "steer-late-a-first" ? 0 : 2500);
+          }
+          break;
+        }
+        if (BEHAVIOR === "start-hangs-late-completed") {
+          // The first start hangs and reports its completion late; later starts answer and keep running.
+          const isFirst = !state.lateCompletedSent;
+          state.lateCompletedSent = true;
+          saveState(state);
+          if (isFirst) {
+            setTimeout(() => {
+              send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
+            }, 1500);
+          } else {
+            send({ id: message.id, result: { turn: buildTurn(turnId) } });
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          }
+          break;
+        }
+        if (BEHAVIOR === "start-hangs-late-started") {
+          // Every start hangs. Only the first one reports turn/started, and only after a delay.
+          const isFirst = !state.lateStartedSent;
+          state.lateStartedSent = true;
+          saveState(state);
+          if (isFirst) {
+            setTimeout(() => {
+              send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+            }, 1500);
+          }
+          break;
+        }
         if ((BEHAVIOR === "start-hangs" || BEHAVIOR === "start-hangs-after-started") && !state.startHungOnce) {
           state.startHungOnce = true;
           saveState(state);
@@ -761,10 +891,22 @@ rl.on("line", (line) => {
 	          threadId: message.params.threadId,
 	          turnId: message.params.turnId
 	        };
-        if (BEHAVIOR === "interruptible-slow-task" || BEHAVIOR === "start-delayed-interruptible" || BEHAVIOR === "start-hangs-after-started") {
+        if (BEHAVIOR === "interruptible-slow-task" || BEHAVIOR === "start-delayed-interruptible" || BEHAVIOR === "start-hangs-after-started" || BEHAVIOR === "start-hangs-late-started" || BEHAVIOR === "start-hangs-late-completed" || BEHAVIOR.startsWith("steer-late-") || BEHAVIOR.startsWith("orphan-steer-") || BEHAVIOR === "uuid-threads") {
           state.requestOrder = [...(state.requestOrder || []), "interrupt:" + message.params.turnId];
         }
 	        saveState(state);
+        if (BEHAVIOR.startsWith("orphan-steer-") && message.params.turnId === state.osY) {
+          const slow = interruptibleTurns.get(message.params.turnId);
+          interruptibleTurns.delete(message.params.turnId);
+          setTimeout(() => {
+            if (slow) {
+              clearTimeout(slow.timer);
+              send({ method: "turn/completed", params: { threadId: slow.threadId, turn: buildTurn(message.params.turnId, "interrupted") } });
+            }
+            send({ id: message.id, result: {} });
+          }, 1000);
+          break;
+        }
 	        const pending = interruptibleTurns.get(message.params.turnId);
 	        if (pending) {
 	          clearTimeout(pending.timer);

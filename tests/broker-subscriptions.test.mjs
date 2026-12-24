@@ -871,7 +871,7 @@ test("broker stops blocking other clients when an abandoned start never answers"
   await waitForUnsubscribes(broker.statePath, [threadId]);
 });
 
-test("broker interrupts a started turn when its owner left and the start never answers", async (t) => {
+test("broker releases the thread when its owner left after turn/started and the start never answers", async (t) => {
   const broker = startBroker("start-hangs-after-started", { CODEX_BROKER_PENDING_START_WAIT_MS: "800" });
   t.after(() => broker.stop());
   assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
@@ -879,17 +879,646 @@ test("broker interrupts a started turn when its owner left and the start never a
   const client = await connectClient(broker.socketPath);
   const threadId = (await client.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
   void client.request("turn/start", { threadId, input: [{ type: "text", text: "started, never answered" }] }).catch(() => {});
-  const started = await client.waitForNotification((message) => message.method === "turn/started");
-  assert.ok(started);
+  assert.ok(await client.waitForNotification((message) => message.method === "turn/started"));
   client.destroy();
 
   await waitForUnsubscribes(broker.statePath, [threadId]);
-  const state = readState(broker.statePath);
-  assert.deepEqual(state.lastInterrupt, { threadId, turnId: started.params.turn.id });
-  const order = state.requestOrder ?? [];
-  const interruptIndex = order.indexOf(`interrupt:${started.params.turn.id}`);
+});
+
+test("broker forwards an interrupt for a pending turn from the same client", async (t) => {
+  const broker = startBroker("start-hangs-after-started");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const client = await connectClient(broker.socketPath);
+  t.after(() => client.end().catch(() => {}));
+  const threadId = (await client.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  void client.request("turn/start", { threadId, input: [{ type: "text", text: "hang" }] }).catch(() => {});
+  const started = await client.waitForNotification((message) => message.method === "turn/started");
+  assert.ok(started);
+
+  const result = await waitWithTimeout(
+    client.request("turn/interrupt", { threadId, turnId: started.params.turn.id }),
+    3000
+  );
+  assert.deepEqual(result, {}, "interrupt was queued behind the pending start");
+  assert.deepEqual(readState(broker.statePath).lastInterrupt, { threadId, turnId: started.params.turn.id });
+});
+
+test("broker forwards an interrupt for a pending turn from another client", async (t) => {
+  const broker = startBroker("start-hangs-after-started");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  t.after(() => owner.end().catch(() => {}));
+  const threadId = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  void owner.request("turn/start", { threadId, input: [{ type: "text", text: "hang" }] }).catch(() => {});
+  const started = await owner.waitForNotification((message) => message.method === "turn/started");
+  assert.ok(started);
+
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  assert.deepEqual(await other.request("turn/interrupt", { threadId, turnId: started.params.turn.id }), {});
+  await assert.rejects(other.request("thread/start", { cwd: process.cwd(), ephemeral: true }), /busy/i);
+});
+
+test("broker does not attribute a late turn/started from an abandoned start to a newer start", async (t) => {
+  const broker = startBroker("start-hangs-late-started", { CODEX_BROKER_PENDING_START_WAIT_MS: "300" });
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const first = await connectClient(broker.socketPath);
+  const firstThreadId = (await first.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  void first.request("turn/start", { threadId: firstThreadId, input: [{ type: "text", text: "abandon" }] }).catch(() => {});
+  await delay(100);
+  first.destroy();
+  await delay(500);
+
+  const second = await connectClient(broker.socketPath);
+  const secondThreadId = (await second.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  void second.request("turn/start", { threadId: secondThreadId, input: [{ type: "text", text: "newer" }] }).catch(() => {});
+  // The first start's turn/started arrives now, while the second start is pending.
+  await delay(1500);
+  second.destroy();
+
+  await waitForUnsubscribes(broker.statePath, [firstThreadId, secondThreadId]);
+  // Cleanup waits PENDING_START_WAIT_MS before interrupting; leave time for a wrong interrupt to land.
+  await delay(1000);
+  const order = readState(broker.statePath).requestOrder ?? [];
+  assert.equal(
+    order.filter((entry) => entry.startsWith("interrupt:")).length,
+    0,
+    `the newer start's cleanup interrupted another start's turn: ${JSON.stringify(order)}`
+  );
+});
+
+test("broker does not attribute a late turn/started to a retried start on the same thread", async (t) => {
+  const broker = startBroker("start-hangs-late-started", { CODEX_BROKER_PENDING_START_WAIT_MS: "300" });
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const first = await connectClient(broker.socketPath);
+  const threadId = (await first.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  void first.request("turn/start", { threadId, input: [{ type: "text", text: "abandon" }] }).catch(() => {});
+  await delay(100);
+  first.destroy();
+  await delay(500);
+
+  const second = await connectClient(broker.socketPath);
+  await second.request("thread/resume", { threadId: threadId });
+  void second.request("turn/start", { threadId, input: [{ type: "text", text: "retry on the same thread" }] }).catch(() => {});
+  // The abandoned start's turn/started arrives on the same thread while the retry is pending.
+  await delay(1500);
+  second.destroy();
+
+  await waitForUnsubscribes(broker.statePath, [threadId]);
+  // Cleanup waits PENDING_START_WAIT_MS before interrupting; leave time for a wrong interrupt to land.
+  await delay(1000);
+  const order = readState(broker.statePath).requestOrder ?? [];
+  assert.equal(
+    order.filter((entry) => entry.startsWith("interrupt:")).length,
+    0,
+    `the retry's cleanup interrupted the abandoned start's turn: ${JSON.stringify(order)}`
+  );
+});
+
+test("broker does not mark a stream active when its turn completed before the start response", async (t) => {
+  const broker = startBroker("start-delayed-interruptible");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  t.after(() => owner.end().catch(() => {}));
+  const threadId = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  const startResponse = owner.request("turn/start", { threadId, input: [{ type: "text", text: "interrupt early" }] });
+  const started = await owner.waitForNotification((message) => message.method === "turn/started");
+  assert.ok(started);
+  await owner.request("turn/interrupt", { threadId, turnId: started.params.turn.id });
+  assert.ok(await owner.waitForNotification((message) => message.method === "turn/completed"));
+  await startResponse;
+
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  const result = await other.request("thread/start", { cwd: process.cwd(), ephemeral: true });
+  assert.ok(result?.thread?.id, "broker stayed busy after the turn had already completed");
+});
+
+test("broker keeps the active stream when an abandoned turn on the same thread completes late", async (t) => {
+  const broker = startBroker("start-hangs-late-completed", { CODEX_BROKER_PENDING_START_WAIT_MS: "300" });
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const first = await connectClient(broker.socketPath);
+  const threadId = (await first.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  void first.request("turn/start", { threadId, input: [{ type: "text", text: "abandon" }] }).catch(() => {});
+  await delay(100);
+  first.destroy();
+  await delay(500);
+
+  const second = await connectClient(broker.socketPath);
+  t.after(() => second.end().catch(() => {}));
+  await second.request("thread/resume", { threadId: threadId });
+  await second.request("turn/start", { threadId, input: [{ type: "text", text: "keep running" }] });
+  // The abandoned turn's completion arrives on the same thread while the second turn is active.
+  assert.ok(await second.waitForNotification((message) => message.method === "turn/completed", 4000));
+
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  await assert.rejects(
+    other.request("thread/start", { cwd: process.cwd(), ephemeral: true }),
+    /busy/i,
+    "a late completion from another turn ended the active stream"
+  );
+});
+
+test("broker does not interrupt a turn again after it was interrupted during its start", async (t) => {
+  const broker = startBroker("start-delayed-interruptible");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  const threadId = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  void owner.request("turn/start", { threadId, input: [{ type: "text", text: "interrupt then leave" }] }).catch(() => {});
+  const started = await owner.waitForNotification((message) => message.method === "turn/started");
+  assert.ok(started);
+  await owner.request("turn/interrupt", { threadId, turnId: started.params.turn.id });
+  assert.ok(await owner.waitForNotification((message) => message.method === "turn/completed"));
+  owner.destroy();
+
+  await waitForUnsubscribes(broker.statePath, [threadId]);
+  await delay(300);
+  const order = readState(broker.statePath).requestOrder ?? [];
+  assert.equal(
+    order.filter((entry) => entry === `interrupt:${started.params.turn.id}`).length,
+    1,
+    `expected exactly one interrupt, got ${JSON.stringify(order)}`
+  );
+});
+
+test("broker does not stay busy when a review completes before its start response", async (t) => {
+  const broker = startBroker("review-completes-before-response");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  t.after(() => owner.end().catch(() => {}));
+  const threadId = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  const result = await owner.request("review/start", { threadId, delivery: "detached", target: { type: "uncommittedChanges" } });
+  assert.ok(result?.reviewThreadId);
+
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  const started = await other.request("thread/start", { cwd: process.cwd(), ephemeral: true });
+  assert.ok(started?.thread?.id, "broker stayed busy after the review had already completed");
+});
+
+test("broker does not interrupt a steered turn from a late abandoned response after the retry took it over", async (t) => {
+  const broker = startBroker("steer-late-a-first", { CODEX_BROKER_PENDING_START_WAIT_MS: "300" });
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const first = await connectClient(broker.socketPath);
+  const threadId = (await first.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  void first.request("turn/start", { threadId, input: [{ type: "text", text: "abandon" }] }).catch(() => {});
+  const started = await first.waitForNotification((message) => message.method === "turn/started");
+  assert.ok(started);
+  first.destroy();
+  await delay(600);
+
+  const second = await connectClient(broker.socketPath);
+  t.after(() => second.end().catch(() => {}));
+  await second.request("thread/resume", { threadId: threadId });
+  const retry = second.request("turn/start", { threadId, input: [{ type: "text", text: "steer" }] });
+  // The abandoned start's response returns the same turn id while the retry owns or awaits it.
+  const result = await waitWithTimeout(retry, 4000);
+  assert.equal(result.turn.id, started.params.turn.id);
+  // Let the abandoned response land (the fixture answers it 1.2-1.5s after the first start) and any
+  // wrong interrupt reach the app-server.
+  await delay(1500);
+
+  const order = readState(broker.statePath).requestOrder ?? [];
+  assert.equal(
+    order.filter((entry) => entry.startsWith("interrupt:")).length,
+    0,
+    `a late abandoned response interrupted the steered turn: ${JSON.stringify(order)}`
+  );
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  await assert.rejects(other.request("thread/start", { cwd: process.cwd(), ephemeral: true }), /busy/i);
+});
+
+test("broker does not interrupt a steered turn from a late abandoned response while a retry on its thread is pending", async (t) => {
+  const broker = startBroker("steer-late-b-pending", { CODEX_BROKER_PENDING_START_WAIT_MS: "300" });
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const first = await connectClient(broker.socketPath);
+  const threadId = (await first.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  void first.request("turn/start", { threadId, input: [{ type: "text", text: "abandon" }] }).catch(() => {});
+  const started = await first.waitForNotification((message) => message.method === "turn/started");
+  assert.ok(started);
+  first.destroy();
+  await delay(600);
+
+  const second = await connectClient(broker.socketPath);
+  t.after(() => second.end().catch(() => {}));
+  await second.request("thread/resume", { threadId: threadId });
+  const retry = second.request("turn/start", { threadId, input: [{ type: "text", text: "steer" }] });
+  // The abandoned start's response returns the same turn id while the retry owns or awaits it.
+  const result = await waitWithTimeout(retry, 4000);
+  assert.equal(result.turn.id, started.params.turn.id);
+  // Let the abandoned response land (the fixture answers it 1.2-1.5s after the first start) and any
+  // wrong interrupt reach the app-server.
+  await delay(1500);
+
+  const order = readState(broker.statePath).requestOrder ?? [];
+  assert.equal(
+    order.filter((entry) => entry.startsWith("interrupt:")).length,
+    0,
+    `a late abandoned response interrupted the steered turn: ${JSON.stringify(order)}`
+  );
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  await assert.rejects(other.request("thread/start", { cwd: process.cwd(), ephemeral: true }), /busy/i);
+});
+
+test("broker keeps untargeted interrupts from other clients busy while a start is pending", async (t) => {
+  const broker = startBroker("start-hangs-after-started");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  t.after(() => owner.end().catch(() => {}));
+  const threadId = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  void owner.request("turn/start", { threadId, input: [{ type: "text", text: "hang" }] }).catch(() => {});
+  assert.ok(await owner.waitForNotification((message) => message.method === "turn/started"));
+
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  await assert.rejects(other.request("turn/interrupt", { threadId, turnId: "" }), /busy/i);
+  assert.equal(readState(broker.statePath).lastInterrupt ?? null, null);
+});
+
+test("broker does not interrupt a dead owner's active turn after another client steered into it (answered)", async (t) => {
+  const broker = startBroker("orphan-steer-a");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  const threadT = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  const turnX = (await owner.request("turn/start", { threadId: threadT, input: [{ type: "text", text: "x" }] })).turn.id;
+  const threadU = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  void owner.request("turn/start", { threadId: threadU, input: [{ type: "text", text: "y" }] }).catch(() => {});
+  await delay(100);
+  owner.destroy();
+  // The pending start answers at 800ms and the broker then interrupts it; that interrupt answers 1s later.
+  await delay(900);
+
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  await other.request("thread/resume", { threadId: threadT });
+  const steer = other.request("turn/start", { threadId: threadT, input: [{ type: "text", text: "steer" }] });
+  // Let the dead owner's cleanup finish and any wrong interrupt land.
+  await delay(2000);
+  const order = readState(broker.statePath).requestOrder ?? [];
+  assert.ok(order.some((entry) => entry.startsWith("interrupt:") && entry !== `interrupt:${turnX}`), `the pending turn was not interrupted: ${JSON.stringify(order)}`);
+  assert.ok(!order.includes(`interrupt:${turnX}`), `the steered turn was interrupted: ${JSON.stringify(order)}`);
+  assert.equal((await waitWithTimeout(steer, 4000)).turn.id, turnX);
+});
+
+test("broker does not interrupt a dead owner's active turn after another client steered into it (still pending)", async (t) => {
+  const broker = startBroker("orphan-steer-b");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  const threadT = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  const turnX = (await owner.request("turn/start", { threadId: threadT, input: [{ type: "text", text: "x" }] })).turn.id;
+  const threadU = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  void owner.request("turn/start", { threadId: threadU, input: [{ type: "text", text: "y" }] }).catch(() => {});
+  await delay(100);
+  owner.destroy();
+  // The pending start answers at 800ms and the broker then interrupts it; that interrupt answers 1s later.
+  await delay(900);
+
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  await other.request("thread/resume", { threadId: threadT });
+  const steer = other.request("turn/start", { threadId: threadT, input: [{ type: "text", text: "steer" }] });
+  // Let the dead owner's cleanup finish and any wrong interrupt land.
+  await delay(2000);
+  const order = readState(broker.statePath).requestOrder ?? [];
+  assert.ok(order.some((entry) => entry.startsWith("interrupt:") && entry !== `interrupt:${turnX}`), `the pending turn was not interrupted: ${JSON.stringify(order)}`);
+  assert.ok(!order.includes(`interrupt:${turnX}`), `the steered turn was interrupted: ${JSON.stringify(order)}`);
+  assert.equal((await waitWithTimeout(steer, 4000)).turn.id, turnX);
+});
+
+test("broker keeps a steered turn owned after its new owner starts another turn", async (t) => {
+  const broker = startBroker("orphan-steer-a");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  const threadT = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  const turnX = (await owner.request("turn/start", { threadId: threadT, input: [{ type: "text", text: "x" }] })).turn.id;
+  const threadU = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  void owner.request("turn/start", { threadId: threadU, input: [{ type: "text", text: "y" }] }).catch(() => {});
+  await delay(100);
+  owner.destroy();
+  await delay(900);
+
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  await other.request("thread/resume", { threadId: threadT });
+  assert.equal((await other.request("turn/start", { threadId: threadT, input: [{ type: "text", text: "steer" }] })).turn.id, turnX);
+  // A newer turn replaces the active stream; the steered turn is still the other client's.
+  const threadV = (await other.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  await other.request("turn/start", { threadId: threadV, input: [{ type: "text", text: "z" }] });
+  await delay(2000);
+  const order = readState(broker.statePath).requestOrder ?? [];
+  assert.ok(!order.includes(`interrupt:${turnX}`), `the steered turn was interrupted: ${JSON.stringify(order)}`);
+});
+
+test("broker still delivers a pending turn's completion after the same client interrupts an older turn", async (t) => {
+  const broker = startBroker("start-delayed-interruptible");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const client = await connectClient(broker.socketPath);
+  t.after(() => client.end().catch(() => {}));
+  const threadX = (await client.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  const turnX = (await client.request("turn/start", { threadId: threadX, input: [{ type: "text", text: "x" }] })).turn.id;
+  const threadY = (await client.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  const startY = client.request("turn/start", { threadId: threadY, input: [{ type: "text", text: "y" }] });
+  const startedY = await client.waitForNotification(
+    (message) => message.method === "turn/started" && message.params.threadId === threadY
+  );
+  assert.ok(startedY);
+  const turnY = startedY.params.turn.id;
+  await client.request("turn/interrupt", { threadId: threadX, turnId: turnX });
+  await client.request("turn/interrupt", { threadId: threadY, turnId: turnY });
   assert.ok(
-    interruptIndex !== -1 && interruptIndex < order.indexOf(`unsubscribe:${threadId}`),
-    `expected interrupt before unsubscribe, got ${JSON.stringify(order)}`
+    await client.waitForNotification(
+      (message) => message.method === "turn/completed" && message.params.turn.id === turnY,
+      3000
+    ),
+    "the pending turn's completion was dropped"
+  );
+  await startY;
+});
+
+test("broker keeps a steered turn's thread subscribed after the old owner leaves", async (t) => {
+  const broker = startBroker("orphan-steer-a");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  const threadT = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  const turnX = (await owner.request("turn/start", { threadId: threadT, input: [{ type: "text", text: "x" }] })).turn.id;
+  const threadU = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  void owner.request("turn/start", { threadId: threadU, input: [{ type: "text", text: "y" }] }).catch(() => {});
+  await delay(100);
+  owner.destroy();
+  await delay(900);
+
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  await other.request("thread/resume", { threadId: threadT });
+  assert.equal((await other.request("turn/start", { threadId: threadT, input: [{ type: "text", text: "steer" }] })).turn.id, turnX);
+  // Let the old owner's cleanup (its pending start answers at 800ms, that interrupt 1s later) finish.
+  await delay(2500);
+  const state = readState(broker.statePath);
+  assert.ok(!(state.requestOrder ?? []).includes(`unsubscribe:${threadT}`), `the steered turn's thread was unsubscribed: ${JSON.stringify(state.requestOrder)}`);
+  assert.ok((state.subscriptions ?? []).includes(threadT));
+});
+
+test("broker routes an older turn's notifications to its owner after a newer turn of the same client completes", async (t) => {
+  const broker = startBroker("interruptible-slow-task");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  t.after(() => owner.end().catch(() => {}));
+  const threadX = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  const turnX = (await owner.request("turn/start", { threadId: threadX, input: [{ type: "text", text: "x" }] })).turn.id;
+  const threadZ = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  const turnZ = (await owner.request("turn/start", { threadId: threadZ, input: [{ type: "text", text: "z" }] })).turn.id;
+  await owner.request("turn/interrupt", { threadId: threadZ, turnId: turnZ });
+  assert.ok(await owner.waitForNotification((message) => message.method === "turn/completed" && message.params.turn.id === turnZ, 3000));
+
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  // The older turn still runs, so the other client may only interrupt it.
+  await assert.rejects(other.request("thread/start", { cwd: process.cwd(), ephemeral: true }), /busy/i);
+  await other.request("turn/interrupt", { threadId: threadX, turnId: turnX });
+  assert.ok(
+    await owner.waitForNotification((message) => message.method === "turn/completed" && message.params.turn.id === turnX, 3000),
+    "the older turn's completion did not reach its owner"
+  );
+  assert.equal(
+    await other.waitForNotification((message) => message.method === "turn/completed", 300),
+    null,
+    "the older turn's completion went to another client"
+  );
+});
+
+test("broker interrupts every running turn of a disconnected owner", async (t) => {
+  const broker = startBroker("interruptible-slow-task");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  const threadX = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  const turnX = (await owner.request("turn/start", { threadId: threadX, input: [{ type: "text", text: "x" }] })).turn.id;
+  const threadZ = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  const turnZ = (await owner.request("turn/start", { threadId: threadZ, input: [{ type: "text", text: "z" }] })).turn.id;
+  owner.destroy();
+
+  await waitForUnsubscribes(broker.statePath, [threadX, threadZ]);
+  const order = readState(broker.statePath).requestOrder ?? [];
+  for (const [threadId, turnId] of [[threadX, turnX], [threadZ, turnZ]]) {
+    const interruptIndex = order.indexOf(`interrupt:${turnId}`);
+    assert.ok(
+      interruptIndex !== -1 && interruptIndex < order.indexOf(`unsubscribe:${threadId}`),
+      `expected ${turnId} interrupted before ${threadId} was released, got ${JSON.stringify(order)}`
+    );
+  }
+});
+
+test("broker rejects a turn on a thread this client does not own", async (t) => {
+  const broker = startBroker("interruptible-slow-task");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  t.after(() => owner.end().catch(() => {}));
+  const threadId = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  assert.equal((await owner.request("thread/unsubscribe", { threadId })).status, "unsubscribed");
+  // The app-server no longer sends this thread's events, so a turn started now could never finish.
+  await assert.rejects(
+    owner.request("turn/start", { threadId, input: [{ type: "text", text: "after unsubscribe" }] }),
+    /not subscribed/i
+  );
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  assert.ok((await other.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id);
+});
+
+test("broker releases a running turn's stream when its owner unsubscribes the thread", async (t) => {
+  const broker = startBroker("interruptible-slow-task");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  t.after(() => owner.end().catch(() => {}));
+  const threadX = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  await owner.request("turn/start", { threadId: threadX, input: [{ type: "text", text: "x" }] });
+  await owner.request("thread/unsubscribe", { threadId: threadX });
+  const threadY = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  const turnY = (await owner.request("turn/start", { threadId: threadY, input: [{ type: "text", text: "y" }] })).turn.id;
+  await owner.request("turn/interrupt", { threadId: threadY, turnId: turnY });
+  assert.ok(await owner.waitForNotification((message) => message.method === "turn/completed" && message.params.turn.id === turnY, 3000));
+
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  const started = await other.request("thread/start", { cwd: process.cwd(), ephemeral: true });
+  assert.ok(started?.thread?.id, "a stream on the unsubscribed thread kept the broker busy");
+});
+
+test("broker treats thread ids that differ only in letter case as the same thread", async (t) => {
+  const broker = startBroker("uuid-threads");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  t.after(() => owner.end().catch(() => {}));
+  const threadId = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  assert.equal(threadId, threadId.toLowerCase());
+
+  const other = await connectClient(broker.socketPath);
+  // Another client naming the owner's thread in upper case is still not its owner, and its failed
+  // claim must not release the owner's subscription.
+  await assert.rejects(
+    other.request("turn/start", { threadId: threadId.toUpperCase(), input: [{ type: "text", text: "x" }] }),
+    /not subscribed/i
+  );
+  await other.end();
+  await delay(300);
+  const state = readState(broker.statePath);
+  assert.ok(!(state.requestOrder ?? []).includes(`unsubscribe:${threadId}`), JSON.stringify(state.requestOrder));
+
+  // The owner may use either spelling.
+  const result = await owner.request("turn/start", { threadId: threadId.toUpperCase(), input: [{ type: "text", text: "y" }] });
+  assert.ok(result?.turn?.id);
+});
+
+test("broker rejects an inline review on a thread this client does not own", async (t) => {
+  const broker = startBroker("interruptible-slow-task");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  t.after(() => owner.end().catch(() => {}));
+  const threadId = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  await owner.request("thread/unsubscribe", { threadId });
+  await assert.rejects(
+    owner.request("review/start", { threadId, target: { type: "uncommittedChanges" } }),
+    /not subscribed/i
+  );
+});
+
+test("broker treats other UUID spellings of a thread id as the same thread", async (t) => {
+  const broker = startBroker("uuid-threads");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  t.after(() => owner.end().catch(() => {}));
+  const threadId = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  for (const spelling of [threadId.replaceAll("-", ""), `{${threadId}}`, `urn:uuid:${threadId.toUpperCase()}`]) {
+    // Another client releasing the owner's thread under another spelling must not unsubscribe it.
+    assert.equal((await other.request("thread/unsubscribe", { threadId: spelling })).status, "notSubscribed");
+  }
+  const state = readState(broker.statePath);
+  assert.ok(!(state.unsubscribeRequests ?? []).length, JSON.stringify(state.unsubscribeRequests));
+  assert.ok((await owner.request("turn/start", { threadId: threadId.replaceAll("-", ""), input: [{ type: "text", text: "x" }] })).turn.id);
+});
+
+test("broker does not restore ownership of an unsubscribed child from a later collaboration item", async (t) => {
+  const broker = startBroker("collab-after-unsubscribe");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const client = await connectClient(broker.socketPath);
+  t.after(() => client.end().catch(() => {}));
+  const threadId = (await client.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  await client.request("turn/start", { threadId, input: [{ type: "text", text: "delegate" }] });
+  const childStarted = await client.waitForNotification(
+    (message) => message.method === "thread/started" && message.params.thread.parentThreadId === threadId
+  );
+  assert.ok(childStarted);
+  const childId = childStarted.params.thread.id;
+  assert.equal((await client.request("thread/unsubscribe", { threadId: childId })).status, "unsubscribed");
+  assert.ok(await client.waitForNotification((message) => message.method === "turn/completed" && message.params.threadId === threadId, 3000));
+
+  // The collaboration item named the child after it was unsubscribed; that is not a new subscription.
+  await assert.rejects(
+    client.request("turn/start", { threadId: childId, input: [{ type: "text", text: "direct input" }] }),
+    /not subscribed/i
+  );
+});
+
+test("broker keeps a compaction running until its own thread completes, not a child's", async (t) => {
+  const broker = startBroker("compact-with-child");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  t.after(() => owner.end().catch(() => {}));
+  const threadId = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  await owner.request("thread/compact/start", { threadId });
+  assert.ok(
+    await owner.waitForNotification(
+      (message) => message.method === "turn/completed" && message.params.threadId !== threadId,
+      3000
+    ),
+    "the child turn never completed"
+  );
+
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  await assert.rejects(
+    other.request("thread/start", { cwd: process.cwd(), ephemeral: true }),
+    /busy/i,
+    "a child's completion ended the compaction"
+  );
+  assert.ok(
+    await owner.waitForNotification((message) => message.method === "turn/completed" && message.params.threadId === threadId, 3000),
+    "the compaction's completion did not reach its owner"
+  );
+});
+
+test("broker keeps a running turn tracked after an unrelated request from its owner fails", async (t) => {
+  const broker = startBroker("interruptible-slow-task");
+  t.after(() => broker.stop());
+  assert.equal(await broker.listening(), true, `broker never listened: ${broker.stderr()}`);
+
+  const owner = await connectClient(broker.socketPath);
+  t.after(() => owner.end().catch(() => {}));
+  const threadId = (await owner.request("thread/start", { cwd: process.cwd(), ephemeral: true })).thread.id;
+  const turnId = (await owner.request("turn/start", { threadId, input: [{ type: "text", text: "x" }] })).turn.id;
+  await assert.rejects(owner.request("thread/resume", { threadId: "thr_missing" }));
+
+  const other = await connectClient(broker.socketPath);
+  t.after(() => other.end().catch(() => {}));
+  await assert.rejects(other.request("thread/start", { cwd: process.cwd(), ephemeral: true }), /busy/i);
+  await other.request("turn/interrupt", { threadId, turnId });
+  assert.ok(
+    await owner.waitForNotification((message) => message.method === "turn/completed" && message.params.turn.id === turnId, 3000),
+    "the turn's completion did not reach its owner"
   );
 });
