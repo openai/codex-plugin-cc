@@ -179,6 +179,21 @@ function firstMeaningfulLine(text, fallback) {
   return line ?? fallback;
 }
 
+function summarizeFailure(text) {
+  const message = String(text ?? "").trim();
+  try {
+    const parsed = JSON.parse(message);
+    const detail = parsed?.error?.message ?? parsed?.message;
+    if (typeof detail === "string" && detail.trim()) {
+      return firstMeaningfulLine(detail, "");
+    }
+  } catch {
+    // Not a JSON error body; fall through.
+  }
+  const line = firstMeaningfulLine(message, "");
+  return /[\p{L}\p{N}]/u.test(line) ? line : shorten(message);
+}
+
 async function buildSetupReport(cwd, actionsTaken = []) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const nodeStatus = binaryAvailable("node", ["--version"], { cwd });
@@ -496,6 +511,8 @@ async function executeTaskRun(request) {
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
   const failureMessage = result.error?.message ?? result.stderr ?? "";
+  const failed = result.status !== 0 && result.turn?.status === "failed";
+  const failureSummary = failed && result.error?.message ? summarizeFailure(result.error.message) : "";
   const rendered = renderTaskResult(
     {
       rawOutput,
@@ -522,7 +539,10 @@ async function executeTaskRun(request) {
     turnId: result.turnId,
     payload,
     rendered,
-    summary: firstMeaningfulLine(rawOutput, firstMeaningfulLine(failureMessage, `${taskMetadata.title} finished.`)),
+    summary:
+      failureSummary ||
+      firstMeaningfulLine(rawOutput, firstMeaningfulLine(failureMessage, `${taskMetadata.title} finished.`)),
+    errorMessage: failed ? String(failureMessage).trim() || null : null,
     jobTitle: taskMetadata.title,
     jobClass: "task",
     write: Boolean(request.write)

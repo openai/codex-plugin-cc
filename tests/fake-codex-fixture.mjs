@@ -585,7 +585,27 @@ rl.on("line", (line) => {
           }
         ];
 
-	        if (BEHAVIOR === "interruptible-slow-task") {
+	        if (BEHAVIOR === "turn-fails-with-json-error") {
+	          const error = {
+	            message: JSON.stringify(
+	              {
+	                type: "error",
+	                error: {
+	                  type: "invalid_request_error",
+	                  code: "unsupported_value",
+	                  message: "Unsupported value: 'minimal' is not supported with this model.",
+	                  param: "reasoning.effort"
+	                },
+	                status: 400
+	              },
+	              null,
+	              2
+	            )
+	          };
+	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          send({ method: "error", params: { threadId: thread.id, turnId, error, willRetry: false } });
+	          send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "failed", error) } });
+	        } else if (BEHAVIOR === "interruptible-slow-task") {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          const timer = setTimeout(() => {
 	            if (!interruptibleTurns.has(turnId)) {

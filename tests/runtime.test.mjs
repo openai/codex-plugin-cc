@@ -345,6 +345,44 @@ test("task reports the actual Codex auth error when the run is rejected", () => 
   assert.match(result.stderr, /authentication expired; run codex login/);
 });
 
+test("task stores the failure reason when a turn fails without throwing", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "turn-fails-with-json-error");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const result = run("node", [SCRIPT, "task", "check failed turn"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+
+  assert.notEqual(result.status, 0);
+
+  const reason = "Unsupported value: 'minimal' is not supported with this model.";
+  const stateDir = resolveStateDir(repo);
+  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+  assert.equal(state.jobs.length, 1);
+  const indexed = state.jobs[0];
+  assert.equal(indexed.status, "failed");
+  assert.equal(indexed.summary, reason);
+  assert.match(indexed.errorMessage, /Unsupported value: 'minimal'/);
+
+  const stored = JSON.parse(fs.readFileSync(path.join(stateDir, "jobs", `${indexed.id}.json`), "utf8"));
+  assert.equal(stored.status, "failed");
+  assert.match(stored.errorMessage, /Unsupported value: 'minimal'/);
+
+  const status = run("node", [SCRIPT, "status"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, new RegExp(`Summary: ${reason}`));
+  assert.doesNotMatch(status.stdout, /Summary: \{/);
+});
+
 test("review accepts the quoted raw argument style for built-in base-branch review", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
