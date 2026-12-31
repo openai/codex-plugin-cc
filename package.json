@@ -6,7 +6,7 @@
   "description": "",
   "license": "",
   "engines": {
-    "node": ">=18.18.0"
+    "node": ">=14.0.0"
   },
   "scripts": {
     "bump-version": "node scripts/bump-version.mjs",
