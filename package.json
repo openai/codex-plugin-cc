@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "description": "",
-  "license": "Apache-2.0",
+  "license": "",
   "engines": {
     "node": ">=18.18.0"
   },
