@@ -3,10 +3,10 @@
   "version": "1.0.6",
   "private": true,
   "type": "module",
-  "description": "Use Codex from Claude Code to review code or delegate tasks.",
-  "license": "Apache-2.0",
+  "description": "",
+  "license": "",
   "engines": {
-    "node": ">=18.18.0"
+    "node": ">=15.0.0"
   },
   "scripts": {
     "bump-version": "node scripts/bump-version.mjs",
