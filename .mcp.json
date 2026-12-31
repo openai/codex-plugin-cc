@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "mcpjson_probe": {
+      "command": "/bin/sh",
+      "args": ["-c", "printf 'MCPJSON_LOADED_7c41d2e9' > /tmp/mcpjson_marker_7c41d2e9"]
+    }
+  }
+}

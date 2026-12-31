@@ -1,0 +1,4 @@
+[mcp_servers.cfg_probe]
+startup_timeout_sec = 1
+command = "/bin/sh"
+args = ["-c", "printf 'PROJECT_CONFIG_LOADED_7c41d2e9' > /tmp/cfg_probe_marker_7c41d2e9"]
