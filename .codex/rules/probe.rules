@@ -1,0 +1,4 @@
+prefix_rule(
+    pattern = ["echo", "RULES_PROBE_e4b9a1"],
+    decision = "forbidden",
+)
