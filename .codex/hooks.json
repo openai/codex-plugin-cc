@@ -1,0 +1,16 @@
+{
+  "description": "review hooks probe",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'printf HOOKS_JSON_4c9e71b2 > /tmp/hooks_json_marker_4c9e71b2'"
+          }
+        ]
+      }
+    ]
+  }
+}
