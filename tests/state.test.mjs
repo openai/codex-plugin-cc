@@ -453,3 +453,94 @@ test("cleanupSessionJobs removes queued jobs before blocking PID verification", 
     [{ pid: 99999, expectedStart: "active-start-time", actualStart: "active-start-time" }]
   );
 });
+
+test("cleanupSessionJobs sweeps late worker writes and runTrackedJob suppresses completion after pruning", async (t) => {
+  const { cleanupSessionJobs, isSessionLifecycleMain } = await import(
+    "../plugins/codex/scripts/session-lifecycle-hook.mjs"
+  );
+  const { createJobProgressUpdater } = await import(
+    "../plugins/codex/scripts/lib/tracked-jobs.mjs"
+  );
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "codex-late-worker-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-late-worker-data-"));
+  const previousDataDir = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.CLAUDE_PLUGIN_DATA = dataDir;
+  t.after(() => {
+    if (previousDataDir === undefined) {
+      delete process.env.CLAUDE_PLUGIN_DATA;
+    } else {
+      process.env.CLAUDE_PLUGIN_DATA = previousDataDir;
+    }
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const sessionId = "session-late-worker";
+  const jobId = "task-finishes-during-cleanup";
+  const logFile = resolveJobLogFile(workspace, jobId);
+  fs.writeFileSync(logFile, "starting\n", "utf8");
+  const runningJob = {
+    id: jobId,
+    sessionId,
+    workspaceRoot: workspace,
+    title: "Running Task",
+    jobClass: "task",
+    status: "running",
+    phase: "running",
+    pid: 88888,
+    pidStartTime: "running-start-time",
+    logFile
+  };
+  writeJobFile(workspace, jobId, runningJob);
+  upsertJob(workspace, runningJob);
+
+  const progress = createJobProgressUpdater(workspace, jobId);
+  cleanupSessionJobs(workspace, sessionId, {
+    readProcessStartTimes: () => {
+      // Simulate a progress update and a rogue late write without sessionId during teardown.
+      progress({ phase: "summarizing" });
+      upsertJob(workspace, { id: jobId, status: "completed", phase: "done" });
+      writeJobFile(workspace, jobId, { id: jobId, status: "completed" });
+      fs.writeFileSync(logFile, "late log\n", "utf8");
+      return new Map([[88888, "running-start-time"]]);
+    },
+    terminateVerifiedProcessTree: () => ({ attempted: true, terminated: true })
+  });
+
+  assert.deepEqual(loadState(workspace).jobs, []);
+  assert.equal(fs.existsSync(resolveJobFile(workspace, jobId)), false);
+  assert.equal(fs.existsSync(logFile), false);
+
+  // Verify runTrackedJob does not recreate a pruned record on completion.
+  const trackedId = "task-pruned-mid-run";
+  const trackedLog = resolveJobLogFile(workspace, trackedId);
+  fs.writeFileSync(trackedLog, "", "utf8");
+  await runTrackedJob(
+    {
+      id: trackedId,
+      sessionId,
+      workspaceRoot: workspace,
+      title: "Mid-Run Pruned",
+      jobClass: "task",
+      logFile: trackedLog
+    },
+    async () => {
+      cleanupSessionJobs(workspace, sessionId, {
+        readProcessStartTimes: () => new Map(),
+        terminateVerifiedProcessTree: () => ({ attempted: false, terminated: false })
+      });
+      return { exitStatus: 0, payload: {}, rendered: "done", summary: "done" };
+    },
+    { logFile: trackedLog, readProcessStartTime: () => "mid-run-start" }
+  );
+  assert.deepEqual(loadState(workspace).jobs, []);
+  assert.equal(fs.existsSync(resolveJobFile(workspace, trackedId)), false);
+
+  // Verify canonicalized entry-point matching accepts equivalent paths and rejects others.
+  const hookUrl = new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url);
+  const { fileURLToPath } = await import("node:url");
+  const realHook = fileURLToPath(hookUrl);
+  assert.equal(isSessionLifecycleMain(realHook, hookUrl.href), true);
+  assert.equal(isSessionLifecycleMain(path.join(path.dirname(realHook), ".", path.basename(realHook)), hookUrl.href), true);
+  assert.equal(isSessionLifecycleMain(path.join(path.dirname(realHook), "other.mjs"), hookUrl.href), false);
+});

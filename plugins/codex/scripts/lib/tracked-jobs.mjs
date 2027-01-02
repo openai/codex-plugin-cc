@@ -68,6 +68,23 @@ export function createJobRecord(base, options = {}) {
   };
 }
 
+function updateExistingJob(workspaceRoot, jobId, patch) {
+  let updated = false;
+  updateState(workspaceRoot, (state) => {
+    const index = state.jobs.findIndex((entry) => entry.id === jobId);
+    if (index === -1) {
+      return;
+    }
+    state.jobs[index] = {
+      ...state.jobs[index],
+      ...patch,
+      updatedAt: nowIso()
+    };
+    updated = true;
+  });
+  return updated;
+}
+
 export function createJobProgressUpdater(workspaceRoot, jobId) {
   let lastPhase = null;
   let lastThreadId = null;
@@ -100,7 +117,9 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       return;
     }
 
-    upsertJob(workspaceRoot, patch);
+    if (!updateExistingJob(workspaceRoot, jobId, patch)) {
+      return;
+    }
 
     const jobFile = resolveJobFile(workspaceRoot, jobId);
     if (!fs.existsSync(jobFile)) {
@@ -278,19 +297,7 @@ export async function runTrackedJob(job, runner, options = {}) {
     const execution = await runner();
     const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
     const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...runningRecord,
-      status: completionStatus,
-      threadId: execution.threadId ?? null,
-      turnId: execution.turnId ?? null,
-      pid: null,
-      pidStartTime: null,
-      phase: completionStatus === "completed" ? "done" : "failed",
-      completedAt,
-      result: execution.payload,
-      rendered: execution.rendered
-    });
-    upsertJob(job.workspaceRoot, {
+    const updated = updateExistingJob(job.workspaceRoot, job.id, {
       id: job.id,
       status: completionStatus,
       threadId: execution.threadId ?? null,
@@ -301,23 +308,27 @@ export async function runTrackedJob(job, runner, options = {}) {
       pidStartTime: null,
       completedAt
     });
-    appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
+    if (updated) {
+      writeJobFile(job.workspaceRoot, job.id, {
+        ...runningRecord,
+        status: completionStatus,
+        threadId: execution.threadId ?? null,
+        turnId: execution.turnId ?? null,
+        pid: null,
+        pidStartTime: null,
+        phase: completionStatus === "completed" ? "done" : "failed",
+        completedAt,
+        result: execution.payload,
+        rendered: execution.rendered
+      });
+      appendLogBlock(logFile, "Final output", execution.rendered);
+    }
     return execution;
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
     const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...existing,
-      status: "failed",
-      phase: "failed",
-      errorMessage,
-      pid: null,
-      pidStartTime: null,
-      completedAt,
-      logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
-    });
-    upsertJob(job.workspaceRoot, {
+    const updated = updateExistingJob(job.workspaceRoot, job.id, {
       id: job.id,
       status: "failed",
       phase: "failed",
@@ -326,6 +337,18 @@ export async function runTrackedJob(job, runner, options = {}) {
       errorMessage,
       completedAt
     });
+    if (updated) {
+      writeJobFile(job.workspaceRoot, job.id, {
+        ...existing,
+        status: "failed",
+        phase: "failed",
+        errorMessage,
+        pid: null,
+        pidStartTime: null,
+        completedAt,
+        logFile: logFile ?? existing.logFile ?? null
+      });
+    }
     throw error;
   }
 }

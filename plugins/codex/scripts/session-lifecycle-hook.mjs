@@ -15,7 +15,7 @@ import {
   sendBrokerShutdown,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
-import { loadState, resolveStateFile, saveState } from "./lib/state.mjs";
+import { loadState, resolveJobFile, resolveStateFile, saveState } from "./lib/state.mjs";
 import { TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
@@ -58,6 +58,8 @@ export function cleanupSessionJobs(cwd, sessionId, options = {}) {
     return;
   }
 
+  const removedIds = new Set(removedJobs.map((job) => job.id));
+
   // Persist job removal before blocking PID verification so queued or starting
   // workers cannot pass their startup guard while teardown probes other PIDs.
   saveState(workspaceRoot, {
@@ -88,6 +90,29 @@ export function cleanupSessionJobs(cwd, sessionId, options = {}) {
       });
     } catch {
       // Ignore teardown failures during session shutdown.
+    }
+  }
+
+  // Final sweep after active workers have stopped so any late writes from a
+  // finishing worker (including entries recreated without sessionId) are removed.
+  const afterState = loadState(workspaceRoot);
+  const remaining = afterState.jobs.filter(
+    (job) => job.sessionId !== sessionId && !removedIds.has(job.id)
+  );
+  if (remaining.length !== afterState.jobs.length) {
+    saveState(workspaceRoot, {
+      ...afterState,
+      jobs: remaining
+    });
+  }
+  for (const job of removedJobs) {
+    try {
+      fs.rmSync(resolveJobFile(workspaceRoot, job.id), { force: true });
+      if (job.logFile) {
+        fs.rmSync(job.logFile, { force: true });
+      }
+    } catch {
+      // Ignore teardown cleanup failures for job artifacts.
     }
   }
 }
@@ -145,10 +170,22 @@ async function main() {
   }
 }
 
-const isMainModule =
-  process.argv[1] != null && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+function canonicalPath(filePath) {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
 
-if (isMainModule) {
+export function isSessionLifecycleMain(argv1 = process.argv[1], moduleUrl = import.meta.url) {
+  if (!argv1) {
+    return false;
+  }
+  return canonicalPath(argv1) === canonicalPath(fileURLToPath(moduleUrl));
+}
+
+if (isSessionLifecycleMain()) {
   main().catch((error) => {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     process.exit(1);
