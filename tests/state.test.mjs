@@ -5,7 +5,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { makeTempDir } from "./helpers.mjs";
-import { resolveJobFile, resolveJobLogFile, resolveStateDir, resolveStateFile, saveState } from "../plugins/codex/scripts/lib/state.mjs";
+import {
+  loadState,
+  readJobFile,
+  resolveJobFile,
+  resolveJobLogFile,
+  resolveStateDir,
+  resolveStateFile,
+  saveState,
+  upsertJob,
+  writeJobFile
+} from "../plugins/codex/scripts/lib/state.mjs";
+import { enqueueQueuedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 
 test("resolveStateDir uses a temp-backed per-workspace directory", () => {
   const workspace = makeTempDir();
@@ -102,4 +113,69 @@ test("saveState prunes dropped job artifacts when indexed jobs exceed the cap", 
       .flatMap((jobId) => [`${jobId}.json`, `${jobId}.log`])
       .sort()
   );
+});
+
+test("enqueueQueuedJob publishes the job request before spawning and avoids clobbering running workers", () => {
+  const workspace = makeTempDir();
+  const logFile = resolveJobLogFile(workspace, "task-queued");
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  fs.writeFileSync(logFile, "", "utf8");
+
+  let requestVisibleOnSpawn = null;
+  enqueueQueuedJob(
+    { id: "task-queued", workspaceRoot: workspace, title: "Codex Task", jobClass: "task" },
+    { prompt: "investigate" },
+    {
+      logFile,
+      spawnWorker: () => {
+        const stored = readJobFile(resolveJobFile(workspace, "task-queued"));
+        requestVisibleOnSpawn = stored?.request ?? null;
+        return { pid: 4242 };
+      },
+      readProcessStartTime: (pid) => {
+        assert.equal(pid, 4242);
+        return "987654321";
+      }
+    }
+  );
+
+  assert.deepEqual(requestVisibleOnSpawn, { prompt: "investigate" });
+  const queuedStateJob = loadState(workspace).jobs.find((entry) => entry.id === "task-queued");
+  assert.equal(queuedStateJob?.status, "queued");
+  assert.equal(queuedStateJob?.pid, 4242);
+  assert.equal(queuedStateJob?.pidStartTime, "987654321");
+  const queuedFileJob = readJobFile(resolveJobFile(workspace, "task-queued"));
+  assert.equal(queuedFileJob?.pid, 4242);
+  assert.equal(queuedFileJob?.pidStartTime, "987654321");
+
+  const runningLog = resolveJobLogFile(workspace, "task-fast-worker");
+  fs.writeFileSync(runningLog, "", "utf8");
+  enqueueQueuedJob(
+    { id: "task-fast-worker", workspaceRoot: workspace, title: "Codex Task", jobClass: "task" },
+    { prompt: "fast start" },
+    {
+      logFile: runningLog,
+      spawnWorker: () => ({ pid: 5151 }),
+      readProcessStartTime: () => {
+        // Simulate a fast worker transitioning the job before the parent's start-time probe returns.
+        const runningRecord = {
+          ...readJobFile(resolveJobFile(workspace, "task-fast-worker")),
+          status: "running",
+          phase: "starting",
+          pid: 5151,
+          pidStartTime: "worker-start-time"
+        };
+        writeJobFile(workspace, "task-fast-worker", runningRecord);
+        upsertJob(workspace, runningRecord);
+        return "parent-late-probe";
+      }
+    }
+  );
+
+  const runningStateJob = loadState(workspace).jobs.find((entry) => entry.id === "task-fast-worker");
+  assert.equal(runningStateJob?.status, "running");
+  assert.equal(runningStateJob?.pidStartTime, "worker-start-time");
+  const runningFileJob = readJobFile(resolveJobFile(workspace, "task-fast-worker"));
+  assert.equal(runningFileJob?.status, "running");
+  assert.equal(runningFileJob?.pidStartTime, "worker-start-time");
 });

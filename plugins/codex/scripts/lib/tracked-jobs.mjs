@@ -2,7 +2,7 @@ import fs from "node:fs";
 import process from "node:process";
 
 import { readProcessStartTime } from "./process.mjs";
-import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, writeJobFile } from "./state.mjs";
+import { readJobFile, resolveJobFile, resolveJobLogFile, updateState, upsertJob, writeJobFile } from "./state.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 
@@ -138,6 +138,81 @@ function readStoredJobOrNull(workspaceRoot, jobId) {
     return null;
   }
   return readJobFile(jobFile);
+}
+
+export function enqueueQueuedJob(
+  job,
+  request,
+  {
+    logFile,
+    spawnWorker,
+    readProcessStartTime: readProcessStartTimeImpl = readProcessStartTime
+  }
+) {
+  const queuedRecord = {
+    ...job,
+    status: "queued",
+    phase: "queued",
+    pid: null,
+    pidStartTime: null,
+    logFile,
+    request
+  };
+  writeJobFile(job.workspaceRoot, job.id, queuedRecord);
+  upsertJob(job.workspaceRoot, queuedRecord);
+
+  let child;
+  try {
+    child = spawnWorker();
+  } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    const completedAt = nowIso();
+    writeJobFile(job.workspaceRoot, job.id, {
+      ...queuedRecord,
+      status: "failed",
+      phase: "failed",
+      errorMessage,
+      completedAt
+    });
+    upsertJob(job.workspaceRoot, {
+      id: job.id,
+      status: "failed",
+      phase: "failed",
+      pid: null,
+      pidStartTime: null,
+      errorMessage,
+      completedAt
+    });
+    throw error;
+  }
+
+  const childPid = child?.pid ?? null;
+  if (childPid != null) {
+    const childPidStartTime = readProcessStartTimeImpl(childPid);
+    let stillQueued = false;
+    updateState(job.workspaceRoot, (state) => {
+      const existing = state.jobs.find((entry) => entry.id === job.id);
+      if (!existing || existing.status !== "queued") {
+        return;
+      }
+      stillQueued = true;
+      existing.pid = childPid;
+      existing.pidStartTime = childPidStartTime;
+      existing.updatedAt = nowIso();
+    });
+    if (stillQueued) {
+      const stored = readStoredJobOrNull(job.workspaceRoot, job.id);
+      if (stored && stored.status === "queued") {
+        writeJobFile(job.workspaceRoot, job.id, {
+          ...stored,
+          pid: childPid,
+          pidStartTime: childPidStartTime
+        });
+      }
+    }
+  }
+
+  return queuedRecord;
 }
 
 export async function runTrackedJob(job, runner, options = {}) {

@@ -1636,7 +1636,52 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
   assert.match(fs.readFileSync(logFile, "utf8"), /Cancelled by user/);
 });
 
-test("cancel leaves an unrelated live process running when pidStartTime mismatches or is missing", () => {
+function runAsync(command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: options.env ?? process.env,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("error", reject);
+    child.on("close", (status, signal) => {
+      resolve({ status, signal, stdout, stderr });
+    });
+    if (options.input != null) {
+      child.stdin.write(options.input);
+    }
+    child.stdin.end();
+  });
+}
+
+function waitForExitOrGrace(child, graceMs = 200) {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve({ exited: true, exitCode: child.exitCode, signalCode: child.signalCode });
+  }
+  return new Promise((resolve) => {
+    const onExit = (exitCode, signalCode) => {
+      clearTimeout(timer);
+      resolve({ exited: true, exitCode, signalCode });
+    };
+    const timer = setTimeout(() => {
+      child.off("exit", onExit);
+      resolve({ exited: false, exitCode: child.exitCode, signalCode: child.signalCode });
+    }, graceMs);
+    child.once("exit", onExit);
+  });
+}
+
+test("cancel leaves an unrelated live process running when pidStartTime mismatches or is missing", async () => {
   for (const [label, pidStartTime, expectedNote] of [
     ["mismatched", "199999999999999999", /PID was reused/i],
     ["missing", null, /start time was not recorded/i]
@@ -1651,7 +1696,10 @@ test("cancel leaves an unrelated live process running when pidStartTime mismatch
       detached: true,
       stdio: "ignore"
     });
-    unrelated.unref();
+    let exitedEarly = false;
+    unrelated.once("exit", () => {
+      exitedEarly = true;
+    });
 
     try {
       const logFile = path.join(jobsDir, `task-${label}.log`);
@@ -1686,13 +1734,20 @@ test("cancel leaves an unrelated live process running when pidStartTime mismatch
         "utf8"
       );
 
-      const cancelResult = run("node", [SCRIPT, "cancel", `task-${label}`, "--json"], { cwd: workspace });
+      const cancelResult = await runAsync("node", [SCRIPT, "cancel", `task-${label}`, "--json"], {
+        cwd: workspace
+      });
       assert.equal(cancelResult.status, 0, cancelResult.stderr);
       const parsed = JSON.parse(cancelResult.stdout);
       assert.equal(parsed.status, "cancelled");
       assert.match(parsed.processTerminationNote ?? "", expectedNote);
 
-      // Unrelated process must still be alive.
+      // Yield to the event loop and observe child exit events so killed children cannot pass as zombies on POSIX.
+      const survival = await waitForExitOrGrace(unrelated, 200);
+      assert.equal(exitedEarly, false);
+      assert.equal(survival.exited, false);
+      assert.equal(unrelated.exitCode, null);
+      assert.equal(unrelated.signalCode, null);
       assert.doesNotThrow(() => process.kill(unrelated.pid, 0));
 
       const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
@@ -1711,6 +1766,7 @@ test("cancel leaves an unrelated live process running when pidStartTime mismatch
           // Ignore missing process.
         }
       }
+      await waitForExitOrGrace(unrelated, 1000);
     }
   }
 });
@@ -2005,7 +2061,7 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
   assert.equal(otherJob.logFile, otherSessionLog);
 });
 
-test("SessionEnd leaves an unrelated live process running when pidStartTime mismatches or is missing", () => {
+test("SessionEnd leaves an unrelated live process running when pidStartTime mismatches or is missing", async () => {
   for (const [label, pidStartTime] of [
     ["mismatched", "199999999999999999"],
     ["missing", null]
@@ -2021,7 +2077,10 @@ test("SessionEnd leaves an unrelated live process running when pidStartTime mism
       detached: true,
       stdio: "ignore"
     });
-    unrelated.unref();
+    let exitedEarly = false;
+    unrelated.once("exit", () => {
+      exitedEarly = true;
+    });
 
     try {
       const runningLog = path.join(jobsDir, `review-${label}.log`);
@@ -2052,7 +2111,7 @@ test("SessionEnd leaves an unrelated live process running when pidStartTime mism
         "utf8"
       );
 
-      const result = run("node", [SESSION_HOOK, "SessionEnd"], {
+      const result = await runAsync("node", [SESSION_HOOK, "SessionEnd"], {
         cwd: repo,
         env: {
           ...process.env,
@@ -2066,6 +2125,11 @@ test("SessionEnd leaves an unrelated live process running when pidStartTime mism
       });
 
       assert.equal(result.status, 0, result.stderr);
+      const survival = await waitForExitOrGrace(unrelated, 200);
+      assert.equal(exitedEarly, false);
+      assert.equal(survival.exited, false);
+      assert.equal(unrelated.exitCode, null);
+      assert.equal(unrelated.signalCode, null);
       assert.doesNotThrow(() => process.kill(unrelated.pid, 0));
 
       const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
@@ -2080,6 +2144,7 @@ test("SessionEnd leaves an unrelated live process running when pidStartTime mism
           // Ignore missing process.
         }
       }
+      await waitForExitOrGrace(unrelated, 1000);
     }
   }
 });

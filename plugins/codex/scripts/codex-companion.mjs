@@ -24,7 +24,7 @@ import {
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
-import { binaryAvailable, readProcessStartTime, terminateVerifiedProcessTree } from "./lib/process.mjs";
+import { binaryAvailable, terminateVerifiedProcessTree } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
@@ -48,6 +48,7 @@ import {
   createJobProgressUpdater,
   createJobRecord,
   createProgressReporter,
+  enqueueQueuedJob,
   nowIso,
   runTrackedJob,
   SESSION_ID_ENV
@@ -685,19 +686,10 @@ function enqueueBackgroundTask(cwd, job, request) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
 
-  const child = spawnDetachedTaskWorker(cwd, job.id);
-  const childPid = child.pid ?? null;
-  const queuedRecord = {
-    ...job,
-    status: "queued",
-    phase: "queued",
-    pid: childPid,
-    pidStartTime: childPid != null ? readProcessStartTime(childPid) : null,
+  enqueueQueuedJob(job, request, {
     logFile,
-    request
-  };
-  writeJobFile(job.workspaceRoot, job.id, queuedRecord);
-  upsertJob(job.workspaceRoot, queuedRecord);
+    spawnWorker: () => spawnDetachedTaskWorker(cwd, job.id)
+  });
 
   return {
     payload: {
