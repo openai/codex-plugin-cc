@@ -311,3 +311,145 @@ test("runTrackedJob aborts without executing when SessionEnd removes queued job 
   assert.equal(runnerCalled, false);
   assert.deepEqual(loadState(workspace).jobs, []);
 });
+
+test("runTrackedJob registers foreground jobs before probing so SessionEnd aborts startup", async (t) => {
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "codex-fg-sessionend-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-fg-sessionend-data-"));
+  const previousDataDir = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.CLAUDE_PLUGIN_DATA = dataDir;
+  t.after(() => {
+    if (previousDataDir === undefined) {
+      delete process.env.CLAUDE_PLUGIN_DATA;
+    } else {
+      process.env.CLAUDE_PLUGIN_DATA = previousDataDir;
+    }
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const sessionId = "foreground-teardown-race";
+  const foregroundJob = {
+    id: "task-foreground-teardown",
+    sessionId,
+    workspaceRoot: workspace,
+    title: "Codex Task",
+    jobClass: "task"
+  };
+
+  const hookScript = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "plugins",
+    "codex",
+    "scripts",
+    "session-lifecycle-hook.mjs"
+  );
+
+  let runnerCalled = false;
+  const result = await runTrackedJob(
+    foregroundJob,
+    async () => {
+      runnerCalled = true;
+      return { exitStatus: 0, payload: {}, rendered: "done", summary: "done" };
+    },
+    {
+      readProcessStartTime: () => {
+        // Foreground job must already be visible in state before the probe completes.
+        assert.equal(loadState(workspace).jobs.some((entry) => entry.id === foregroundJob.id), true);
+        const hook = spawnSync(process.execPath, [hookScript, "SessionEnd"], {
+          cwd: workspace,
+          env: { ...process.env, CLAUDE_PLUGIN_DATA: dataDir },
+          input: JSON.stringify({ cwd: workspace, session_id: sessionId }),
+          encoding: "utf8"
+        });
+        assert.equal(hook.status, 0, hook.stderr);
+        return "fg-start-time";
+      }
+    }
+  );
+
+  assert.equal(result, null);
+  assert.equal(runnerCalled, false);
+  assert.deepEqual(loadState(workspace).jobs, []);
+});
+
+test("cleanupSessionJobs removes queued jobs before blocking PID verification", async (t) => {
+  const { cleanupSessionJobs } = await import("../plugins/codex/scripts/session-lifecycle-hook.mjs");
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "codex-cleanup-order-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-cleanup-order-data-"));
+  const previousDataDir = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.CLAUDE_PLUGIN_DATA = dataDir;
+  t.after(() => {
+    if (previousDataDir === undefined) {
+      delete process.env.CLAUDE_PLUGIN_DATA;
+    } else {
+      process.env.CLAUDE_PLUGIN_DATA = previousDataDir;
+    }
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const sessionId = "session-cleanup-order";
+  const runningJob = {
+    id: "task-active-pid",
+    sessionId,
+    workspaceRoot: workspace,
+    title: "Active Task",
+    jobClass: "task",
+    status: "running",
+    phase: "running",
+    pid: 99999,
+    pidStartTime: "active-start-time"
+  };
+  const queuedJob = {
+    id: "task-queued-null-pid",
+    sessionId,
+    workspaceRoot: workspace,
+    title: "Queued Task",
+    jobClass: "task",
+    status: "queued",
+    phase: "queued",
+    pid: null,
+    pidStartTime: null
+  };
+  writeJobFile(workspace, runningJob.id, runningJob);
+  upsertJob(workspace, runningJob);
+  writeJobFile(workspace, queuedJob.id, queuedJob);
+  upsertJob(workspace, queuedJob);
+
+  let queuedStartPromise = null;
+  let queuedRunnerCalled = false;
+  const terminated = [];
+
+  cleanupSessionJobs(workspace, sessionId, {
+    readProcessStartTimes: (pids) => {
+      assert.deepEqual(pids, [99999]);
+      // By the time blocking PID verification runs, state & job files are already pruned.
+      assert.deepEqual(loadState(workspace).jobs, []);
+      assert.equal(fs.existsSync(resolveJobFile(workspace, queuedJob.id)), false);
+      queuedStartPromise = runTrackedJob(
+        queuedJob,
+        async () => {
+          queuedRunnerCalled = true;
+          return { exitStatus: 0, payload: {}, rendered: "done", summary: "done" };
+        },
+        { requireExistingRecord: true, readProcessStartTime: () => "late-worker-start" }
+      );
+      return new Map([[99999, "active-start-time"]]);
+    },
+    terminateVerifiedProcessTree: (pid, expectedStart, opts) => {
+      terminated.push({ pid, expectedStart, actualStart: opts?.actualStartTime ?? null });
+      return { attempted: true, terminated: true };
+    }
+  });
+
+  assert.equal(await queuedStartPromise, null);
+  assert.equal(queuedRunnerCalled, false);
+  assert.deepEqual(loadState(workspace).jobs, []);
+  assert.deepEqual(
+    terminated.filter((entry) => entry.pid === 99999),
+    [{ pid: 99999, expectedStart: "active-start-time", actualStart: "active-start-time" }]
+  );
+});

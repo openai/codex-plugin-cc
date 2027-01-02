@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 
 import fs from "node:fs";
+import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 
 import { readProcessStartTimes, terminateProcessTree, terminateVerifiedProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
@@ -39,7 +41,7 @@ function appendEnvVar(name, value) {
   fs.appendFileSync(process.env.CLAUDE_ENV_FILE, `export ${name}=${shellEscape(value)}\n`, "utf8");
 }
 
-function cleanupSessionJobs(cwd, sessionId) {
+export function cleanupSessionJobs(cwd, sessionId, options = {}) {
   if (!cwd || !sessionId) {
     return;
   }
@@ -56,6 +58,13 @@ function cleanupSessionJobs(cwd, sessionId) {
     return;
   }
 
+  // Persist job removal before blocking PID verification so queued or starting
+  // workers cannot pass their startup guard while teardown probes other PIDs.
+  saveState(workspaceRoot, {
+    ...state,
+    jobs: state.jobs.filter((job) => job.sessionId !== sessionId)
+  });
+
   const activeJobs = removedJobs.filter(
     (job) => job.status === "queued" || job.status === "running"
   );
@@ -68,22 +77,19 @@ function cleanupSessionJobs(cwd, sessionId) {
         job.pidStartTime.trim().length > 0
     )
     .map((job) => job.pid);
-  const startTimes = pidsToVerify.length > 0 ? readProcessStartTimes(pidsToVerify) : new Map();
+  const readStartTimes = options.readProcessStartTimes ?? readProcessStartTimes;
+  const terminateVerified = options.terminateVerifiedProcessTree ?? terminateVerifiedProcessTree;
+  const startTimes = pidsToVerify.length > 0 ? readStartTimes(pidsToVerify) : new Map();
 
   for (const job of activeJobs) {
     try {
-      terminateVerifiedProcessTree(job.pid ?? Number.NaN, job.pidStartTime ?? null, {
+      terminateVerified(job.pid ?? Number.NaN, job.pidStartTime ?? null, {
         actualStartTime: startTimes.get(job.pid) ?? null
       });
     } catch {
       // Ignore teardown failures during session shutdown.
     }
   }
-
-  saveState(workspaceRoot, {
-    ...state,
-    jobs: state.jobs.filter((job) => job.sessionId !== sessionId)
-  });
 }
 
 function handleSessionStart(input) {
@@ -139,7 +145,12 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exit(1);
-});
+const isMainModule =
+  process.argv[1] != null && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainModule) {
+  main().catch((error) => {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exit(1);
+  });
+}

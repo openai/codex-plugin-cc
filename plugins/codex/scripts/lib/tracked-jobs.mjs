@@ -220,6 +220,19 @@ const TERMINAL_JOB_STATUSES = new Set(["cancelled", "completed", "failed"]);
 export async function runTrackedJob(job, runner, options = {}) {
   const readStartTime = options.readProcessStartTime ?? readProcessStartTime;
   const requireExistingRecord = options.requireExistingRecord ?? job.status === "queued";
+  const logFile = options.logFile ?? job.logFile ?? null;
+  if (!requireExistingRecord) {
+    const initialRecord = {
+      ...job,
+      status: "queued",
+      phase: "queued",
+      pid: null,
+      pidStartTime: null,
+      logFile
+    };
+    writeJobFile(job.workspaceRoot, job.id, initialRecord);
+    upsertJob(job.workspaceRoot, initialRecord);
+  }
   const workerStartTime = readStartTime(process.pid);
   const runningRecord = {
     ...job,
@@ -228,7 +241,7 @@ export async function runTrackedJob(job, runner, options = {}) {
     phase: "starting",
     pid: process.pid,
     pidStartTime: workerStartTime,
-    logFile: options.logFile ?? job.logFile ?? null
+    logFile
   };
 
   let abortedBeforeStart = false;
@@ -236,9 +249,10 @@ export async function runTrackedJob(job, runner, options = {}) {
     const existing = state.jobs.find((entry) => entry.id === job.id);
     const stored = readStoredJobOrNull(job.workspaceRoot, job.id);
     if (
-      (requireExistingRecord && (!existing || !stored)) ||
-      (existing && TERMINAL_JOB_STATUSES.has(existing.status)) ||
-      (stored && TERMINAL_JOB_STATUSES.has(stored.status))
+      !existing ||
+      !stored ||
+      TERMINAL_JOB_STATUSES.has(existing.status) ||
+      TERMINAL_JOB_STATUSES.has(stored.status)
     ) {
       abortedBeforeStart = true;
       return;
