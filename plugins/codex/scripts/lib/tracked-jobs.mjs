@@ -68,11 +68,17 @@ export function createJobRecord(base, options = {}) {
   };
 }
 
+const TERMINAL_JOB_STATUSES = new Set(["cancelled", "completed", "failed"]);
+
 function updateExistingJob(workspaceRoot, jobId, patch) {
   let updated = false;
   updateState(workspaceRoot, (state) => {
     const index = state.jobs.findIndex((entry) => entry.id === jobId);
-    if (index === -1) {
+    if (index === -1 || TERMINAL_JOB_STATUSES.has(state.jobs[index].status)) {
+      return;
+    }
+    const stored = readStoredJobOrNull(workspaceRoot, jobId);
+    if (stored && TERMINAL_JOB_STATUSES.has(stored.status)) {
       return;
     }
     state.jobs[index] = {
@@ -127,6 +133,9 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
     }
 
     const storedJob = readJobFile(jobFile);
+    if (TERMINAL_JOB_STATUSES.has(storedJob?.status)) {
+      return;
+    }
     writeJobFile(workspaceRoot, jobId, {
       ...storedJob,
       ...patch
@@ -233,8 +242,6 @@ export function enqueueQueuedJob(
 
   return queuedRecord;
 }
-
-const TERMINAL_JOB_STATUSES = new Set(["cancelled", "completed", "failed"]);
 
 export async function runTrackedJob(job, runner, options = {}) {
   const readStartTime = options.readProcessStartTime ?? readProcessStartTime;

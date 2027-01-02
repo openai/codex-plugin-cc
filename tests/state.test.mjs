@@ -544,3 +544,65 @@ test("cleanupSessionJobs sweeps late worker writes and runTrackedJob suppresses 
   assert.equal(isSessionLifecycleMain(path.join(path.dirname(realHook), ".", path.basename(realHook)), hookUrl.href), true);
   assert.equal(isSessionLifecycleMain(path.join(path.dirname(realHook), "other.mjs"), hookUrl.href), false);
 });
+
+test("runTrackedJob keeps cancelled status terminal when worker finishes after PID verification skipped", async (t) => {
+  const { createJobProgressUpdater } = await import(
+    "../plugins/codex/scripts/lib/tracked-jobs.mjs"
+  );
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "codex-cancelled-terminal-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-cancelled-terminal-data-"));
+  const previousDataDir = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.CLAUDE_PLUGIN_DATA = dataDir;
+  t.after(() => {
+    if (previousDataDir === undefined) {
+      delete process.env.CLAUDE_PLUGIN_DATA;
+    } else {
+      process.env.CLAUDE_PLUGIN_DATA = previousDataDir;
+    }
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const jobId = "task-cancelled-while-running";
+  const logFile = resolveJobLogFile(workspace, jobId);
+  fs.writeFileSync(logFile, "", "utf8");
+  const progress = createJobProgressUpdater(workspace, jobId);
+
+  await runTrackedJob(
+    {
+      id: jobId,
+      workspaceRoot: workspace,
+      title: "Cancelable Running Job",
+      jobClass: "task",
+      logFile
+    },
+    async () => {
+      // Simulate cancel persisting cancelled while leaving the worker process alive.
+      upsertJob(workspace, {
+        id: jobId,
+        status: "cancelled",
+        phase: "cancelled",
+        pid: null,
+        pidStartTime: null
+      });
+      const existing = readJobFile(resolveJobFile(workspace, jobId));
+      writeJobFile(workspace, jobId, {
+        ...existing,
+        status: "cancelled",
+        phase: "cancelled",
+        pid: null,
+        pidStartTime: null
+      });
+      progress({ phase: "late-progress" });
+      return { exitStatus: 0, payload: { ok: true }, rendered: "late output", summary: "late" };
+    },
+    { logFile, readProcessStartTime: () => null }
+  );
+
+  const stateJob = loadState(workspace).jobs.find((entry) => entry.id === jobId);
+  assert.equal(stateJob?.status, "cancelled");
+  assert.equal(stateJob?.phase, "cancelled");
+  const fileJob = readJobFile(resolveJobFile(workspace, jobId));
+  assert.equal(fileJob?.status, "cancelled");
+  assert.equal(fileJob?.phase, "cancelled");
+});
