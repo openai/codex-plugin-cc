@@ -242,3 +242,72 @@ test("runTrackedJob aborts without executing when cancelled during worker start-
   assert.equal(stateJob?.status, "cancelled");
   assert.equal(readJobFile(resolveJobFile(workspace, jobId))?.status, "cancelled");
 });
+
+test("runTrackedJob aborts without executing when SessionEnd removes queued job during start-time probe", async (t) => {
+  const { spawnSync } = await import("node:child_process");
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "codex-sessionend-before-start-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-sessionend-data-"));
+  const previousDataDir = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.CLAUDE_PLUGIN_DATA = dataDir;
+  t.after(() => {
+    if (previousDataDir === undefined) {
+      delete process.env.CLAUDE_PLUGIN_DATA;
+    } else {
+      process.env.CLAUDE_PLUGIN_DATA = previousDataDir;
+    }
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const jobId = "task-removed-by-session-end";
+  const sessionId = "session-teardown-race";
+  const queuedRecord = {
+    id: jobId,
+    sessionId,
+    workspaceRoot: workspace,
+    title: "Codex Task",
+    jobClass: "task",
+    status: "queued",
+    phase: "queued",
+    pid: null,
+    pidStartTime: null
+  };
+  writeJobFile(workspace, jobId, queuedRecord);
+  upsertJob(workspace, queuedRecord);
+
+  const { fileURLToPath } = await import("node:url");
+  const hookScript = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "plugins",
+    "codex",
+    "scripts",
+    "session-lifecycle-hook.mjs"
+  );
+
+  let runnerCalled = false;
+  const result = await runTrackedJob(
+    queuedRecord,
+    async () => {
+      runnerCalled = true;
+      return { exitStatus: 0, payload: {}, rendered: "done", summary: "done" };
+    },
+    {
+      requireExistingRecord: true,
+      readProcessStartTime: () => {
+        const hook = spawnSync(process.execPath, [hookScript, "SessionEnd"], {
+          cwd: workspace,
+          env: { ...process.env, CLAUDE_PLUGIN_DATA: dataDir },
+          input: JSON.stringify({ cwd: workspace, session_id: sessionId }),
+          encoding: "utf8"
+        });
+        assert.equal(hook.status, 0, hook.stderr);
+        return "worker-start-time";
+      }
+    }
+  );
+
+  assert.equal(result, null);
+  assert.equal(runnerCalled, false);
+  assert.deepEqual(loadState(workspace).jobs, []);
+});

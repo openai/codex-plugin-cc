@@ -219,6 +219,7 @@ const TERMINAL_JOB_STATUSES = new Set(["cancelled", "completed", "failed"]);
 
 export async function runTrackedJob(job, runner, options = {}) {
   const readStartTime = options.readProcessStartTime ?? readProcessStartTime;
+  const requireExistingRecord = options.requireExistingRecord ?? job.status === "queued";
   const workerStartTime = readStartTime(process.pid);
   const runningRecord = {
     ...job,
@@ -235,6 +236,7 @@ export async function runTrackedJob(job, runner, options = {}) {
     const existing = state.jobs.find((entry) => entry.id === job.id);
     const stored = readStoredJobOrNull(job.workspaceRoot, job.id);
     if (
+      (requireExistingRecord && (!existing || !stored)) ||
       (existing && TERMINAL_JOB_STATUSES.has(existing.status)) ||
       (stored && TERMINAL_JOB_STATUSES.has(stored.status))
     ) {

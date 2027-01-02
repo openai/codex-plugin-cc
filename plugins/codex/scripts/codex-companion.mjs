@@ -870,7 +870,7 @@ async function handleTaskWorker(argv) {
         ...request,
         onProgress: progress
       }),
-    { logFile }
+    { logFile, requireExistingRecord: true }
   );
 }
 
