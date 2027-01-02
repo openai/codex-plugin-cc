@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { terminateProcessTree, terminateVerifiedProcessTree } from "./lib/process.mjs";
+import { readProcessStartTimes, terminateProcessTree, terminateVerifiedProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
   clearBrokerSession,
@@ -56,13 +56,25 @@ function cleanupSessionJobs(cwd, sessionId) {
     return;
   }
 
-  for (const job of removedJobs) {
-    const stillRunning = job.status === "queued" || job.status === "running";
-    if (!stillRunning) {
-      continue;
-    }
+  const activeJobs = removedJobs.filter(
+    (job) => job.status === "queued" || job.status === "running"
+  );
+  const pidsToVerify = activeJobs
+    .filter(
+      (job) =>
+        Number.isInteger(job.pid) &&
+        job.pid > 0 &&
+        typeof job.pidStartTime === "string" &&
+        job.pidStartTime.trim().length > 0
+    )
+    .map((job) => job.pid);
+  const startTimes = pidsToVerify.length > 0 ? readProcessStartTimes(pidsToVerify) : new Map();
+
+  for (const job of activeJobs) {
     try {
-      terminateVerifiedProcessTree(job.pid ?? Number.NaN, job.pidStartTime ?? null);
+      terminateVerifiedProcessTree(job.pid ?? Number.NaN, job.pidStartTime ?? null, {
+        actualStartTime: startTimes.get(job.pid) ?? null
+      });
     } catch {
       // Ignore teardown failures during session shutdown.
     }

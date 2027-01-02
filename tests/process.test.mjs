@@ -5,6 +5,7 @@ import process from "node:process";
 import {
   parseProcStatStartTime,
   readProcessStartTime,
+  readProcessStartTimes,
   terminateProcessTree,
   terminateVerifiedProcessTree
 } from "../plugins/codex/scripts/lib/process.mjs";
@@ -161,4 +162,76 @@ test("terminateVerifiedProcessTree terminates only when start time matches", () 
   assert.equal(matched.delivered, true);
   assert.equal(matched.skippedReason, null);
   assert.equal(killed, 1);
+
+  const prefetchedMatch = terminateVerifiedProcessTree(1234, "100", {
+    platform: "win32",
+    runCommandImpl,
+    actualStartTime: "100",
+    readProcessStartTimeImpl() {
+      throw new Error("should not probe when actualStartTime is prefetched");
+    }
+  });
+  assert.equal(prefetchedMatch.delivered, true);
+  assert.equal(killed, 2);
+
+  const prefetchedMismatch = terminateVerifiedProcessTree(1234, "100", {
+    platform: "win32",
+    runCommandImpl,
+    actualStartTime: "999",
+    readProcessStartTimeImpl() {
+      throw new Error("should not probe when actualStartTime is prefetched");
+    }
+  });
+  assert.equal(prefetchedMismatch.attempted, false);
+  assert.equal(prefetchedMismatch.skippedReason, "start-time-mismatch");
+  assert.equal(killed, 2);
+});
+
+test("readProcessStartTimes batches multiple PIDs into one platform query", () => {
+  let winCalls = 0;
+  const winMap = readProcessStartTimes([101, 202, 101], {
+    platform: "win32",
+    runCommandImpl(command, args) {
+      winCalls += 1;
+      assert.equal(command, "powershell.exe");
+      assert.ok(args.at(-1).includes("101,202"));
+      return {
+        command,
+        args,
+        status: 0,
+        signal: null,
+        stdout: "101=134433291609316956\r\n202=134433291609999999\r\n",
+        stderr: "",
+        error: null
+      };
+    }
+  });
+  assert.equal(winCalls, 1);
+  assert.equal(winMap.get(101), "134433291609316956");
+  assert.equal(winMap.get(202), "134433291609999999");
+
+  let darwinCalls = 0;
+  const darwinMap = readProcessStartTimes([101, 202], {
+    platform: "darwin",
+    runCommandImpl(command, args) {
+      darwinCalls += 1;
+      assert.equal(command, "ps");
+      assert.deepEqual(args, ["-o", "pid=,lstart=", "-p", "101,202"]);
+      return {
+        command,
+        args,
+        status: 0,
+        signal: null,
+        stdout: "  101 Fri Jan  2 09:00:00 2027\n  202 Fri Jan  2 09:01:00 2027\n",
+        stderr: "",
+        error: null
+      };
+    }
+  });
+  assert.equal(darwinCalls, 1);
+  assert.equal(darwinMap.get(101), "Fri Jan 2 09:00:00 2027");
+  assert.equal(darwinMap.get(202), "Fri Jan 2 09:01:00 2027");
+
+  const liveMap = readProcessStartTimes([process.pid]);
+  assert.equal(liveMap.get(process.pid), readProcessStartTime(process.pid));
 });

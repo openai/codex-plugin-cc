@@ -131,6 +131,86 @@ export function readProcessStartTime(pid, options = {}) {
   return value || null;
 }
 
+export function readProcessStartTimes(pids, options = {}) {
+  const uniquePids = [...new Set((Array.isArray(pids) ? pids : []).filter((pid) => Number.isInteger(pid) && pid > 0))];
+  const results = new Map();
+  if (uniquePids.length === 0) {
+    return results;
+  }
+
+  const platform = options.platform ?? process.platform;
+  const timeout = options.timeout ?? DEFAULT_START_TIME_TIMEOUT_MS;
+
+  if (platform === "linux") {
+    const readFileSyncImpl = options.readFileSyncImpl ?? fs.readFileSync;
+    for (const pid of uniquePids) {
+      try {
+        const value = parseProcStatStartTime(readFileSyncImpl(`/proc/${pid}/stat`, "utf8"));
+        if (value) {
+          results.set(pid, value);
+        }
+      } catch {
+        // Process exited or unreadable.
+      }
+    }
+    return results;
+  }
+
+  const runCommandImpl = options.runCommandImpl ?? runCommand;
+
+  if (platform === "win32") {
+    const result = runCommandImpl(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `Get-Process -Id ${uniquePids.join(",")} -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id)=$($_.StartTime.ToUniversalTime().ToFileTimeUtc())" }`
+      ],
+      {
+        cwd: options.cwd,
+        env: options.env,
+        shell: false,
+        timeout
+      }
+    );
+    if (result.error || result.status !== 0) {
+      return results;
+    }
+    for (const line of result.stdout.split(/\r?\n/)) {
+      const match = /^(\d+)=(\d+)$/.exec(line.trim());
+      if (match) {
+        results.set(Number.parseInt(match[1], 10), match[2]);
+      }
+    }
+    return results;
+  }
+
+  const result = runCommandImpl("ps", ["-o", "pid=,lstart=", "-p", uniquePids.join(",")], {
+    cwd: options.cwd,
+    env: {
+      ...(options.env ?? process.env),
+      LC_ALL: "C",
+      TZ: "UTC"
+    },
+    shell: false,
+    timeout
+  });
+  if (result.error || result.status !== 0) {
+    return results;
+  }
+  for (const line of result.stdout.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(.+?)\s*$/.exec(line);
+    if (match) {
+      const normalized = match[2].replace(/\s+/g, " ");
+      if (normalized) {
+        results.set(Number.parseInt(match[1], 10), normalized);
+      }
+    }
+  }
+  return results;
+}
+
 export function terminateVerifiedProcessTree(pid, expectedStartTime, options = {}) {
   if (!Number.isInteger(pid) || pid <= 0) {
     return { attempted: false, delivered: false, method: null, skippedReason: "invalid-pid" };
@@ -141,8 +221,9 @@ export function terminateVerifiedProcessTree(pid, expectedStartTime, options = {
     return { attempted: false, delivered: false, method: null, skippedReason: "missing-start-time" };
   }
 
+  const hasPrefetched = Object.prototype.hasOwnProperty.call(options, "actualStartTime");
   const readStartTimeImpl = options.readProcessStartTimeImpl ?? readProcessStartTime;
-  const actual = readStartTimeImpl(pid, options);
+  const actual = hasPrefetched ? options.actualStartTime : readStartTimeImpl(pid, options);
   if (!actual) {
     return { attempted: false, delivered: false, method: null, skippedReason: "unreadable-start-time" };
   }

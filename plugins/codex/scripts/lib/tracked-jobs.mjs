@@ -215,18 +215,48 @@ export function enqueueQueuedJob(
   return queuedRecord;
 }
 
+const TERMINAL_JOB_STATUSES = new Set(["cancelled", "completed", "failed"]);
+
 export async function runTrackedJob(job, runner, options = {}) {
+  const readStartTime = options.readProcessStartTime ?? readProcessStartTime;
+  const workerStartTime = readStartTime(process.pid);
   const runningRecord = {
     ...job,
     status: "running",
     startedAt: nowIso(),
     phase: "starting",
     pid: process.pid,
-    pidStartTime: readProcessStartTime(process.pid),
+    pidStartTime: workerStartTime,
     logFile: options.logFile ?? job.logFile ?? null
   };
+
+  let abortedBeforeStart = false;
+  updateState(job.workspaceRoot, (state) => {
+    const existing = state.jobs.find((entry) => entry.id === job.id);
+    const stored = readStoredJobOrNull(job.workspaceRoot, job.id);
+    if (
+      (existing && TERMINAL_JOB_STATUSES.has(existing.status)) ||
+      (stored && TERMINAL_JOB_STATUSES.has(stored.status))
+    ) {
+      abortedBeforeStart = true;
+      return;
+    }
+    const merged = {
+      ...(existing ?? {}),
+      ...runningRecord,
+      updatedAt: nowIso()
+    };
+    const index = state.jobs.findIndex((entry) => entry.id === job.id);
+    if (index >= 0) {
+      state.jobs[index] = merged;
+    } else {
+      state.jobs.push(merged);
+    }
+  });
+  if (abortedBeforeStart) {
+    return null;
+  }
   writeJobFile(job.workspaceRoot, job.id, runningRecord);
-  upsertJob(job.workspaceRoot, runningRecord);
 
   try {
     const execution = await runner();

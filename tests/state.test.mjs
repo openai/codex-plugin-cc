@@ -16,7 +16,7 @@ import {
   upsertJob,
   writeJobFile
 } from "../plugins/codex/scripts/lib/state.mjs";
-import { enqueueQueuedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
+import { enqueueQueuedJob, runTrackedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 
 test("resolveStateDir uses a temp-backed per-workspace directory", () => {
   const workspace = makeTempDir();
@@ -178,4 +178,67 @@ test("enqueueQueuedJob publishes the job request before spawning and avoids clob
   const runningFileJob = readJobFile(resolveJobFile(workspace, "task-fast-worker"));
   assert.equal(runningFileJob?.status, "running");
   assert.equal(runningFileJob?.pidStartTime, "worker-start-time");
+});
+
+test("runTrackedJob aborts without executing when cancelled during worker start-time probe", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "codex-cancelled-before-start-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-cancelled-data-"));
+  const previousDataDir = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.CLAUDE_PLUGIN_DATA = dataDir;
+  t.after(() => {
+    if (previousDataDir === undefined) {
+      delete process.env.CLAUDE_PLUGIN_DATA;
+    } else {
+      process.env.CLAUDE_PLUGIN_DATA = previousDataDir;
+    }
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const jobId = "task-cancel-during-probe";
+  const queuedRecord = {
+    id: jobId,
+    workspaceRoot: workspace,
+    title: "Codex Task",
+    jobClass: "task",
+    status: "queued",
+    phase: "queued",
+    pid: null,
+    pidStartTime: null
+  };
+  writeJobFile(workspace, jobId, queuedRecord);
+  upsertJob(workspace, queuedRecord);
+
+  let runnerCalled = false;
+  const result = await runTrackedJob(
+    queuedRecord,
+    async () => {
+      runnerCalled = true;
+      return { exitStatus: 0, payload: {}, rendered: "done", summary: "done" };
+    },
+    {
+      readProcessStartTime: () => {
+        // Simulate cancel recording cancelled state while worker identity probe is running.
+        upsertJob(workspace, {
+          id: jobId,
+          status: "cancelled",
+          phase: "cancelled",
+          pid: null,
+          pidStartTime: null
+        });
+        writeJobFile(workspace, jobId, {
+          ...queuedRecord,
+          status: "cancelled",
+          phase: "cancelled"
+        });
+        return "worker-start-time";
+      }
+    }
+  );
+
+  assert.equal(result, null);
+  assert.equal(runnerCalled, false);
+  const stateJob = loadState(workspace).jobs.find((entry) => entry.id === jobId);
+  assert.equal(stateJob?.status, "cancelled");
+  assert.equal(readJobFile(resolveJobFile(workspace, jobId))?.status, "cancelled");
 });
