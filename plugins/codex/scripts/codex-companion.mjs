@@ -24,7 +24,7 @@ import {
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
-import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
+import { binaryAvailable, readProcessStartTime, terminateVerifiedProcessTree } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
@@ -686,11 +686,13 @@ function enqueueBackgroundTask(cwd, job, request) {
   appendLogLine(logFile, "Queued for background execution.");
 
   const child = spawnDetachedTaskWorker(cwd, job.id);
+  const childPid = child.pid ?? null;
   const queuedRecord = {
     ...job,
     status: "queued",
     phase: "queued",
-    pid: child.pid ?? null,
+    pid: childPid,
+    pidStartTime: childPid != null ? readProcessStartTime(childPid) : null,
     logFile,
     request
   };
@@ -983,7 +985,19 @@ async function handleCancel(argv) {
     );
   }
 
-  terminateProcessTree(job.pid ?? Number.NaN);
+  const jobPid = job.pid ?? existing.pid ?? null;
+  const expectedPidStartTime = job.pidStartTime ?? existing.pidStartTime ?? null;
+  const termination = terminateVerifiedProcessTree(jobPid ?? Number.NaN, expectedPidStartTime);
+  const skipMessages = {
+    "missing-start-time": `Left PID ${jobPid} running because its start time was not recorded.`,
+    "unreadable-start-time": `Left PID ${jobPid} untouched because its start time could not be verified.`,
+    "start-time-mismatch": `Left PID ${jobPid} running because its start time no longer matches this job (PID was reused).`
+  };
+  const processTerminationNote =
+    jobPid != null && termination.skippedReason ? (skipMessages[termination.skippedReason] ?? null) : null;
+  if (processTerminationNote) {
+    appendLogLine(job.logFile, processTerminationNote);
+  }
   appendLogLine(job.logFile, "Cancelled by user.");
 
   const completedAt = nowIso();
@@ -992,6 +1006,7 @@ async function handleCancel(argv) {
     status: "cancelled",
     phase: "cancelled",
     pid: null,
+    pidStartTime: null,
     completedAt,
     errorMessage: "Cancelled by user."
   };
@@ -1006,6 +1021,7 @@ async function handleCancel(argv) {
     status: "cancelled",
     phase: "cancelled",
     pid: null,
+    pidStartTime: null,
     errorMessage: "Cancelled by user.",
     completedAt
   });
@@ -1015,10 +1031,11 @@ async function handleCancel(argv) {
     status: "cancelled",
     title: job.title,
     turnInterruptAttempted: interrupt.attempted,
-    turnInterrupted: interrupt.interrupted
+    turnInterrupted: interrupt.interrupted,
+    ...(processTerminationNote ? { processTerminationNote } : {})
   };
 
-  outputCommandResult(payload, renderCancelReport(nextJob), options.json);
+  outputCommandResult(payload, renderCancelReport(nextJob, { processTerminationNote }), options.json);
 }
 
 async function main() {

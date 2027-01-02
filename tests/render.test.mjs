@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { renderReviewResult, renderStoredJobResult } from "../plugins/codex/scripts/lib/render.mjs";
+import { renderCancelReport, renderReviewResult, renderStoredJobResult } from "../plugins/codex/scripts/lib/render.mjs";
 
 test("renderReviewResult degrades gracefully when JSON is missing required review fields", () => {
   const output = renderReviewResult(
@@ -56,4 +56,14 @@ test("renderStoredJobResult prefers rendered output for structured review jobs",
   assert.doesNotMatch(output, /^\{/);
   assert.match(output, /Codex session ID: thr_123/);
   assert.match(output, /Resume in Codex: codex resume thr_123/);
+});
+
+test("renderCancelReport includes processTerminationNote when termination was skipped", () => {
+  const output = renderCancelReport(
+    { id: "task-123", title: "Codex Task", summary: "Investigate timeout" },
+    { processTerminationNote: "Left PID 9999 running because its start time was not recorded." }
+  );
+
+  assert.match(output, /Cancelled task-123\./);
+  assert.match(output, /- Process: Left PID 9999 running because its start time was not recorded\./);
 });

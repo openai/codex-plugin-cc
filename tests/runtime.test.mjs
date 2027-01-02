@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { readProcessStartTime } from "../plugins/codex/scripts/lib/process.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1595,6 +1596,7 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
             jobClass: "task",
             summary: "Investigate flaky test",
             pid: sleeper.pid,
+            pidStartTime: readProcessStartTime(sleeper.pid),
             logFile,
             createdAt: "2026-03-18T15:30:00.000Z",
             startedAt: "2026-03-18T15:30:01.000Z",
@@ -1632,6 +1634,85 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
   const stored = JSON.parse(fs.readFileSync(jobFile, "utf8"));
   assert.equal(stored.status, "cancelled");
   assert.match(fs.readFileSync(logFile, "utf8"), /Cancelled by user/);
+});
+
+test("cancel leaves an unrelated live process running when pidStartTime mismatches or is missing", () => {
+  for (const [label, pidStartTime, expectedNote] of [
+    ["mismatched", "199999999999999999", /PID was reused/i],
+    ["missing", null, /start time was not recorded/i]
+  ]) {
+    const workspace = makeTempDir();
+    const stateDir = resolveStateDir(workspace);
+    const jobsDir = path.join(stateDir, "jobs");
+    fs.mkdirSync(jobsDir, { recursive: true });
+
+    const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      cwd: workspace,
+      detached: true,
+      stdio: "ignore"
+    });
+    unrelated.unref();
+
+    try {
+      const logFile = path.join(jobsDir, `task-${label}.log`);
+      const jobFile = path.join(jobsDir, `task-${label}.json`);
+      fs.writeFileSync(logFile, "[2026-03-18T15:30:00.000Z] Starting Codex Task.\n", "utf8");
+      fs.writeFileSync(jobFile, JSON.stringify({ id: `task-${label}`, status: "running", logFile }, null, 2), "utf8");
+      fs.writeFileSync(
+        path.join(stateDir, "state.json"),
+        `${JSON.stringify(
+          {
+            version: 1,
+            config: { stopReviewGate: false },
+            jobs: [
+              {
+                id: `task-${label}`,
+                status: "running",
+                title: "Codex Task",
+                jobClass: "task",
+                summary: "Stale pid check",
+                pid: unrelated.pid,
+                ...(pidStartTime != null ? { pidStartTime } : {}),
+                logFile,
+                createdAt: "2026-03-18T15:30:00.000Z",
+                startedAt: "2026-03-18T15:30:01.000Z",
+                updatedAt: "2026-03-18T15:30:02.000Z"
+              }
+            ]
+          },
+          null,
+          2
+        )}\n`,
+        "utf8"
+      );
+
+      const cancelResult = run("node", [SCRIPT, "cancel", `task-${label}`, "--json"], { cwd: workspace });
+      assert.equal(cancelResult.status, 0, cancelResult.stderr);
+      const parsed = JSON.parse(cancelResult.stdout);
+      assert.equal(parsed.status, "cancelled");
+      assert.match(parsed.processTerminationNote ?? "", expectedNote);
+
+      // Unrelated process must still be alive.
+      assert.doesNotThrow(() => process.kill(unrelated.pid, 0));
+
+      const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+      const cancelled = state.jobs.find((job) => job.id === `task-${label}`);
+      assert.equal(cancelled.status, "cancelled");
+      assert.equal(cancelled.pid, null);
+      assert.equal(cancelled.pidStartTime, null);
+      assert.match(fs.readFileSync(logFile, "utf8"), expectedNote);
+    } finally {
+      try {
+        process.kill(-unrelated.pid, "SIGTERM");
+      } catch {
+        try {
+          process.kill(unrelated.pid, "SIGTERM");
+        } catch {
+          // Ignore missing process.
+        }
+      }
+    }
+  }
 });
 
 test("cancel without a job id ignores active jobs from other Claude sessions", () => {
@@ -1866,6 +1947,7 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
             title: "Codex Review",
             sessionId: "sess-current",
             pid: sleeper.pid,
+            pidStartTime: readProcessStartTime(sleeper.pid),
             logFile: runningLog,
             createdAt: "2026-03-18T15:32:00.000Z",
             updatedAt: "2026-03-18T15:33:00.000Z"
@@ -1921,6 +2003,85 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
   assert.deepEqual(state.jobs.map((job) => job.id), ["review-other"]);
   const otherJob = state.jobs[0];
   assert.equal(otherJob.logFile, otherSessionLog);
+});
+
+test("SessionEnd leaves an unrelated live process running when pidStartTime mismatches or is missing", () => {
+  for (const [label, pidStartTime] of [
+    ["mismatched", "199999999999999999"],
+    ["missing", null]
+  ]) {
+    const repo = makeTempDir();
+    initGitRepo(repo);
+    const stateDir = resolveStateDir(repo);
+    const jobsDir = path.join(stateDir, "jobs");
+    fs.mkdirSync(jobsDir, { recursive: true });
+
+    const unrelated = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      cwd: repo,
+      detached: true,
+      stdio: "ignore"
+    });
+    unrelated.unref();
+
+    try {
+      const runningLog = path.join(jobsDir, `review-${label}.log`);
+      fs.writeFileSync(runningLog, "running\n", "utf8");
+      fs.writeFileSync(
+        path.join(stateDir, "state.json"),
+        `${JSON.stringify(
+          {
+            version: 1,
+            config: { stopReviewGate: false },
+            jobs: [
+              {
+                id: `review-${label}`,
+                status: "running",
+                title: "Codex Review",
+                sessionId: "sess-current",
+                pid: unrelated.pid,
+                ...(pidStartTime != null ? { pidStartTime } : {}),
+                logFile: runningLog,
+                createdAt: "2026-03-18T15:32:00.000Z",
+                updatedAt: "2026-03-18T15:33:00.000Z"
+              }
+            ]
+          },
+          null,
+          2
+        )}\n`,
+        "utf8"
+      );
+
+      const result = run("node", [SESSION_HOOK, "SessionEnd"], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          CODEX_COMPANION_SESSION_ID: "sess-current"
+        },
+        input: JSON.stringify({
+          hook_event_name: "SessionEnd",
+          session_id: "sess-current",
+          cwd: repo
+        })
+      });
+
+      assert.equal(result.status, 0, result.stderr);
+      assert.doesNotThrow(() => process.kill(unrelated.pid, 0));
+
+      const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+      assert.deepEqual(state.jobs, []);
+    } finally {
+      try {
+        process.kill(-unrelated.pid, "SIGTERM");
+      } catch {
+        try {
+          process.kill(unrelated.pid, "SIGTERM");
+        } catch {
+          // Ignore missing process.
+        }
+      }
+    }
+  }
 });
 
 test("stop hook runs a stop-time review task and blocks on findings when the review gate is enabled", () => {

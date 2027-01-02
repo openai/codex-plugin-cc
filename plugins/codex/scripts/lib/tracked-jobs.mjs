@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
+import { readProcessStartTime } from "./process.mjs";
 import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, writeJobFile } from "./state.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
@@ -146,6 +147,7 @@ export async function runTrackedJob(job, runner, options = {}) {
     startedAt: nowIso(),
     phase: "starting",
     pid: process.pid,
+    pidStartTime: readProcessStartTime(process.pid),
     logFile: options.logFile ?? job.logFile ?? null
   };
   writeJobFile(job.workspaceRoot, job.id, runningRecord);
@@ -161,6 +163,7 @@ export async function runTrackedJob(job, runner, options = {}) {
       threadId: execution.threadId ?? null,
       turnId: execution.turnId ?? null,
       pid: null,
+      pidStartTime: null,
       phase: completionStatus === "completed" ? "done" : "failed",
       completedAt,
       result: execution.payload,
@@ -174,6 +177,7 @@ export async function runTrackedJob(job, runner, options = {}) {
       summary: execution.summary,
       phase: completionStatus === "completed" ? "done" : "failed",
       pid: null,
+      pidStartTime: null,
       completedAt
     });
     appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
@@ -188,6 +192,7 @@ export async function runTrackedJob(job, runner, options = {}) {
       phase: "failed",
       errorMessage,
       pid: null,
+      pidStartTime: null,
       completedAt,
       logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
     });
@@ -196,6 +201,7 @@ export async function runTrackedJob(job, runner, options = {}) {
       status: "failed",
       phase: "failed",
       pid: null,
+      pidStartTime: null,
       errorMessage,
       completedAt
     });

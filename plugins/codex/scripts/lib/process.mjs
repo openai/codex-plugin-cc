@@ -1,5 +1,8 @@
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import process from "node:process";
+
+const DEFAULT_START_TIME_TIMEOUT_MS = 2000;
 
 export function runCommand(command, args = [], options = {}) {
   const result = spawnSync(command, args, {
@@ -10,6 +13,7 @@ export function runCommand(command, args = [], options = {}) {
     maxBuffer: options.maxBuffer,
     stdio: options.stdio ?? "pipe",
     shell: options.shell ?? (process.platform === "win32" ? (process.env.SHELL || true) : false),
+    ...(options.timeout != null ? { timeout: options.timeout } : {}),
     windowsHide: true
   });
 
@@ -52,6 +56,105 @@ export function binaryAvailable(command, versionArgs = ["--version"], options = 
 
 function looksLikeMissingProcessMessage(text) {
   return /not found|no running instance|cannot find|does not exist|no such process/i.test(text);
+}
+
+export function parseProcStatStartTime(statText) {
+  if (typeof statText !== "string") {
+    return null;
+  }
+  const closeParen = statText.lastIndexOf(")");
+  if (closeParen === -1) {
+    return null;
+  }
+  const fields = statText.slice(closeParen + 1).trim().split(/\s+/);
+  // Field 3 (state) is index 0 after "(comm)"; field 22 (starttime) is index 19.
+  const startTicks = fields[19];
+  return startTicks && /^\d+$/.test(startTicks) ? startTicks : null;
+}
+
+export function readProcessStartTime(pid, options = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return null;
+  }
+
+  const platform = options.platform ?? process.platform;
+  const timeout = options.timeout ?? DEFAULT_START_TIME_TIMEOUT_MS;
+
+  if (platform === "linux") {
+    const readFileSyncImpl = options.readFileSyncImpl ?? fs.readFileSync;
+    try {
+      return parseProcStatStartTime(readFileSyncImpl(`/proc/${pid}/stat`, "utf8"));
+    } catch {
+      return null;
+    }
+  }
+
+  const runCommandImpl = options.runCommandImpl ?? runCommand;
+
+  if (platform === "win32") {
+    const result = runCommandImpl(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().ToFileTimeUtc()`
+      ],
+      {
+        cwd: options.cwd,
+        env: options.env,
+        shell: false,
+        timeout
+      }
+    );
+    if (result.error || result.status !== 0) {
+      return null;
+    }
+    const value = result.stdout.trim();
+    return /^\d+$/.test(value) ? value : null;
+  }
+
+  const result = runCommandImpl("ps", ["-o", "lstart=", "-p", String(pid)], {
+    cwd: options.cwd,
+    env: {
+      ...(options.env ?? process.env),
+      LC_ALL: "C",
+      TZ: "UTC"
+    },
+    shell: false,
+    timeout
+  });
+  if (result.error || result.status !== 0) {
+    return null;
+  }
+  const value = result.stdout.trim().replace(/\s+/g, " ");
+  return value || null;
+}
+
+export function terminateVerifiedProcessTree(pid, expectedStartTime, options = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return { attempted: false, delivered: false, method: null, skippedReason: "invalid-pid" };
+  }
+
+  const expected = typeof expectedStartTime === "string" ? expectedStartTime.trim() : "";
+  if (!expected) {
+    return { attempted: false, delivered: false, method: null, skippedReason: "missing-start-time" };
+  }
+
+  const readStartTimeImpl = options.readProcessStartTimeImpl ?? readProcessStartTime;
+  const actual = readStartTimeImpl(pid, options);
+  if (!actual) {
+    return { attempted: false, delivered: false, method: null, skippedReason: "unreadable-start-time" };
+  }
+
+  if (actual !== expected) {
+    return { attempted: false, delivered: false, method: null, skippedReason: "start-time-mismatch" };
+  }
+
+  return {
+    ...terminateProcessTree(pid, options),
+    skippedReason: null
+  };
 }
 
 export function terminateProcessTree(pid, options = {}) {
