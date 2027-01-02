@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, writeJobFile } from "./state.mjs";
+import { readProcessStartTime } from "./process.mjs";
+import { readJobFile, resolveJobFile, resolveJobLogFile, updateState, upsertJob, writeJobFile } from "./state.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 
@@ -67,6 +68,29 @@ export function createJobRecord(base, options = {}) {
   };
 }
 
+const TERMINAL_JOB_STATUSES = new Set(["cancelled", "completed", "failed"]);
+
+function updateExistingJob(workspaceRoot, jobId, patch) {
+  let updated = false;
+  updateState(workspaceRoot, (state) => {
+    const index = state.jobs.findIndex((entry) => entry.id === jobId);
+    if (index === -1 || TERMINAL_JOB_STATUSES.has(state.jobs[index].status)) {
+      return;
+    }
+    const stored = readStoredJobOrNull(workspaceRoot, jobId);
+    if (stored && TERMINAL_JOB_STATUSES.has(stored.status)) {
+      return;
+    }
+    state.jobs[index] = {
+      ...state.jobs[index],
+      ...patch,
+      updatedAt: nowIso()
+    };
+    updated = true;
+  });
+  return updated;
+}
+
 export function createJobProgressUpdater(workspaceRoot, jobId) {
   let lastPhase = null;
   let lastThreadId = null;
@@ -99,7 +123,9 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       return;
     }
 
-    upsertJob(workspaceRoot, patch);
+    if (!updateExistingJob(workspaceRoot, jobId, patch)) {
+      return;
+    }
 
     const jobFile = resolveJobFile(workspaceRoot, jobId);
     if (!fs.existsSync(jobFile)) {
@@ -107,6 +133,9 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
     }
 
     const storedJob = readJobFile(jobFile);
+    if (TERMINAL_JOB_STATUSES.has(storedJob?.status)) {
+      return;
+    }
     writeJobFile(workspaceRoot, jobId, {
       ...storedJob,
       ...patch
@@ -139,34 +168,143 @@ function readStoredJobOrNull(workspaceRoot, jobId) {
   return readJobFile(jobFile);
 }
 
+export function enqueueQueuedJob(
+  job,
+  request,
+  {
+    logFile,
+    spawnWorker,
+    readProcessStartTime: readProcessStartTimeImpl = readProcessStartTime
+  }
+) {
+  const queuedRecord = {
+    ...job,
+    status: "queued",
+    phase: "queued",
+    pid: null,
+    pidStartTime: null,
+    logFile,
+    request
+  };
+  writeJobFile(job.workspaceRoot, job.id, queuedRecord);
+  upsertJob(job.workspaceRoot, queuedRecord);
+
+  let child;
+  try {
+    child = spawnWorker();
+  } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    const completedAt = nowIso();
+    writeJobFile(job.workspaceRoot, job.id, {
+      ...queuedRecord,
+      status: "failed",
+      phase: "failed",
+      errorMessage,
+      completedAt
+    });
+    upsertJob(job.workspaceRoot, {
+      id: job.id,
+      status: "failed",
+      phase: "failed",
+      pid: null,
+      pidStartTime: null,
+      errorMessage,
+      completedAt
+    });
+    throw error;
+  }
+
+  const childPid = child?.pid ?? null;
+  if (childPid != null) {
+    const childPidStartTime = readProcessStartTimeImpl(childPid);
+    let stillQueued = false;
+    updateState(job.workspaceRoot, (state) => {
+      const existing = state.jobs.find((entry) => entry.id === job.id);
+      if (!existing || existing.status !== "queued") {
+        return;
+      }
+      stillQueued = true;
+      existing.pid = childPid;
+      existing.pidStartTime = childPidStartTime;
+      existing.updatedAt = nowIso();
+    });
+    if (stillQueued) {
+      const stored = readStoredJobOrNull(job.workspaceRoot, job.id);
+      if (stored && stored.status === "queued") {
+        writeJobFile(job.workspaceRoot, job.id, {
+          ...stored,
+          pid: childPid,
+          pidStartTime: childPidStartTime
+        });
+      }
+    }
+  }
+
+  return queuedRecord;
+}
+
 export async function runTrackedJob(job, runner, options = {}) {
+  const readStartTime = options.readProcessStartTime ?? readProcessStartTime;
+  const requireExistingRecord = options.requireExistingRecord ?? job.status === "queued";
+  const logFile = options.logFile ?? job.logFile ?? null;
+  if (!requireExistingRecord) {
+    const initialRecord = {
+      ...job,
+      status: "queued",
+      phase: "queued",
+      pid: null,
+      pidStartTime: null,
+      logFile
+    };
+    writeJobFile(job.workspaceRoot, job.id, initialRecord);
+    upsertJob(job.workspaceRoot, initialRecord);
+  }
+  const workerStartTime = readStartTime(process.pid);
   const runningRecord = {
     ...job,
     status: "running",
     startedAt: nowIso(),
     phase: "starting",
     pid: process.pid,
-    logFile: options.logFile ?? job.logFile ?? null
+    pidStartTime: workerStartTime,
+    logFile
   };
+
+  let abortedBeforeStart = false;
+  updateState(job.workspaceRoot, (state) => {
+    const existing = state.jobs.find((entry) => entry.id === job.id);
+    const stored = readStoredJobOrNull(job.workspaceRoot, job.id);
+    if (
+      !existing ||
+      !stored ||
+      TERMINAL_JOB_STATUSES.has(existing.status) ||
+      TERMINAL_JOB_STATUSES.has(stored.status)
+    ) {
+      abortedBeforeStart = true;
+      return;
+    }
+    const merged = {
+      ...(existing ?? {}),
+      ...runningRecord,
+      updatedAt: nowIso()
+    };
+    const index = state.jobs.findIndex((entry) => entry.id === job.id);
+    if (index >= 0) {
+      state.jobs[index] = merged;
+    } else {
+      state.jobs.push(merged);
+    }
+  });
+  if (abortedBeforeStart) {
+    return null;
+  }
   writeJobFile(job.workspaceRoot, job.id, runningRecord);
-  upsertJob(job.workspaceRoot, runningRecord);
 
   try {
     const execution = await runner();
     const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
     const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...runningRecord,
-      status: completionStatus,
-      threadId: execution.threadId ?? null,
-      turnId: execution.turnId ?? null,
-      pid: null,
-      phase: completionStatus === "completed" ? "done" : "failed",
-      completedAt,
-      result: execution.payload,
-      rendered: execution.rendered
-    });
-    upsertJob(job.workspaceRoot, {
+    const updated = updateExistingJob(job.workspaceRoot, job.id, {
       id: job.id,
       status: completionStatus,
       threadId: execution.threadId ?? null,
@@ -174,31 +312,50 @@ export async function runTrackedJob(job, runner, options = {}) {
       summary: execution.summary,
       phase: completionStatus === "completed" ? "done" : "failed",
       pid: null,
+      pidStartTime: null,
       completedAt
     });
-    appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
+    if (updated) {
+      writeJobFile(job.workspaceRoot, job.id, {
+        ...runningRecord,
+        status: completionStatus,
+        threadId: execution.threadId ?? null,
+        turnId: execution.turnId ?? null,
+        pid: null,
+        pidStartTime: null,
+        phase: completionStatus === "completed" ? "done" : "failed",
+        completedAt,
+        result: execution.payload,
+        rendered: execution.rendered
+      });
+      appendLogBlock(logFile, "Final output", execution.rendered);
+    }
     return execution;
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
     const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...existing,
-      status: "failed",
-      phase: "failed",
-      errorMessage,
-      pid: null,
-      completedAt,
-      logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
-    });
-    upsertJob(job.workspaceRoot, {
+    const updated = updateExistingJob(job.workspaceRoot, job.id, {
       id: job.id,
       status: "failed",
       phase: "failed",
       pid: null,
+      pidStartTime: null,
       errorMessage,
       completedAt
     });
+    if (updated) {
+      writeJobFile(job.workspaceRoot, job.id, {
+        ...existing,
+        status: "failed",
+        phase: "failed",
+        errorMessage,
+        pid: null,
+        pidStartTime: null,
+        completedAt,
+        logFile: logFile ?? existing.logFile ?? null
+      });
+    }
     throw error;
   }
 }

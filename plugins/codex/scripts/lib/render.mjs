@@ -445,7 +445,7 @@ export function renderStoredJobResult(job, storedJob) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-export function renderCancelReport(job) {
+export function renderCancelReport(job, options = {}) {
   const lines = [
     "# Codex Cancel",
     "",
@@ -458,6 +458,9 @@ export function renderCancelReport(job) {
   }
   if (job.summary) {
     lines.push(`- Summary: ${job.summary}`);
+  }
+  if (options.processTerminationNote) {
+    lines.push(`- Process: ${options.processTerminationNote}`);
   }
   lines.push("- Check `/codex:status` for the updated queue.");
 

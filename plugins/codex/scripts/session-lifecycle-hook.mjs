@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 
 import fs from "node:fs";
+import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 
-import { terminateProcessTree } from "./lib/process.mjs";
+import { readProcessStartTimes, terminateProcessTree, terminateVerifiedProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
   clearBrokerSession,
@@ -13,7 +15,7 @@ import {
   sendBrokerShutdown,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
-import { loadState, resolveStateFile, saveState } from "./lib/state.mjs";
+import { loadState, resolveJobFile, resolveStateFile, saveState } from "./lib/state.mjs";
 import { TRANSCRIPT_PATH_ENV } from "./lib/claude-session-transfer.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
@@ -39,7 +41,7 @@ function appendEnvVar(name, value) {
   fs.appendFileSync(process.env.CLAUDE_ENV_FILE, `export ${name}=${shellEscape(value)}\n`, "utf8");
 }
 
-function cleanupSessionJobs(cwd, sessionId) {
+export function cleanupSessionJobs(cwd, sessionId, options = {}) {
   if (!cwd || !sessionId) {
     return;
   }
@@ -56,22 +58,63 @@ function cleanupSessionJobs(cwd, sessionId) {
     return;
   }
 
-  for (const job of removedJobs) {
-    const stillRunning = job.status === "queued" || job.status === "running";
-    if (!stillRunning) {
-      continue;
-    }
+  const removedIds = new Set(removedJobs.map((job) => job.id));
+
+  // Persist job removal before blocking PID verification so queued or starting
+  // workers cannot pass their startup guard while teardown probes other PIDs.
+  saveState(workspaceRoot, {
+    ...state,
+    jobs: state.jobs.filter((job) => job.sessionId !== sessionId)
+  });
+
+  const activeJobs = removedJobs.filter(
+    (job) => job.status === "queued" || job.status === "running"
+  );
+  const pidsToVerify = activeJobs
+    .filter(
+      (job) =>
+        Number.isInteger(job.pid) &&
+        job.pid > 0 &&
+        typeof job.pidStartTime === "string" &&
+        job.pidStartTime.trim().length > 0
+    )
+    .map((job) => job.pid);
+  const readStartTimes = options.readProcessStartTimes ?? readProcessStartTimes;
+  const terminateVerified = options.terminateVerifiedProcessTree ?? terminateVerifiedProcessTree;
+  const startTimes = pidsToVerify.length > 0 ? readStartTimes(pidsToVerify) : new Map();
+
+  for (const job of activeJobs) {
     try {
-      terminateProcessTree(job.pid ?? Number.NaN);
+      terminateVerified(job.pid ?? Number.NaN, job.pidStartTime ?? null, {
+        actualStartTime: startTimes.get(job.pid) ?? null
+      });
     } catch {
       // Ignore teardown failures during session shutdown.
     }
   }
 
-  saveState(workspaceRoot, {
-    ...state,
-    jobs: state.jobs.filter((job) => job.sessionId !== sessionId)
-  });
+  // Final sweep after active workers have stopped so any late writes from a
+  // finishing worker (including entries recreated without sessionId) are removed.
+  const afterState = loadState(workspaceRoot);
+  const remaining = afterState.jobs.filter(
+    (job) => job.sessionId !== sessionId && !removedIds.has(job.id)
+  );
+  if (remaining.length !== afterState.jobs.length) {
+    saveState(workspaceRoot, {
+      ...afterState,
+      jobs: remaining
+    });
+  }
+  for (const job of removedJobs) {
+    try {
+      fs.rmSync(resolveJobFile(workspaceRoot, job.id), { force: true });
+      if (job.logFile) {
+        fs.rmSync(job.logFile, { force: true });
+      }
+    } catch {
+      // Ignore teardown cleanup failures for job artifacts.
+    }
+  }
 }
 
 function handleSessionStart(input) {
@@ -127,7 +170,24 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exit(1);
-});
+function canonicalPath(filePath) {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+export function isSessionLifecycleMain(argv1 = process.argv[1], moduleUrl = import.meta.url) {
+  if (!argv1) {
+    return false;
+  }
+  return canonicalPath(argv1) === canonicalPath(fileURLToPath(moduleUrl));
+}
+
+if (isSessionLifecycleMain()) {
+  main().catch((error) => {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exit(1);
+  });
+}
